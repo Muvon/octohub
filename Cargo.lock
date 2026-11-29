@@ -1405,9 +1405,9 @@ dependencies = [
 
 [[package]]
 name = "ipnet"
-version = "2.12.2"
+version = "2.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
+checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 dependencies = [
  "serde",
 ]
@@ -2014,9 +2014,9 @@ dependencies = [
 
 [[package]]
 name = "octolib"
-version = "0.57.0"
+version = "0.58.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "833cec8c5b428d8b78d14731c033c4cbf3f51c63b29fd3e7fa70493cf5c360ff"
+checksum = "293def51afd4dedbcdd274bb58a80eb89a30ad4a61b1c7d15e5c089b8905a55e"
 dependencies = [
  "anyhow",
  "arc-swap",
