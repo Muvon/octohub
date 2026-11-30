@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.17.4] - 2026-11-30
+
+### 🔄 Other Changes
+
+1 maintenance, dependency, and tooling update not listed individually.
+
 ## [0.17.3] - 2026-11-29
 
 ### 🔄 Other Changes
