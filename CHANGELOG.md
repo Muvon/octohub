@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.17.6] - 2026-12-05
+
+### 🔧 Improvements & Optimizations
+
+- **ci**: shift weekly workflow schedule off the hour `c4be17d6`
+- **ci**: schedule Rust CI and cancel closed PR runs `b63c0796`
+
+### 🔄 Other Changes
+
+1 maintenance, dependency, and tooling update not listed individually.
+
 ## [0.17.5] - 2026-12-04
 
 ### 🔄 Other Changes
