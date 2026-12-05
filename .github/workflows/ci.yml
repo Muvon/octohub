@@ -12,7 +12,7 @@ on:
   # Weekly: the beta and nightly toolchains, which do not run on every push. A manual
   # run does the same, for example before a release.
   schedule:
-    - cron: '0 4 * * 1'
+    - cron: '17 4 * * 1' # not minute 0: GitHub delays runs scheduled on the hour
   workflow_dispatch:
 
 # A new push supersedes whatever is still running for the same branch or PR —
