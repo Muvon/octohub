@@ -60,8 +60,11 @@ impl Hub {
 	async fn new(config: Config) -> Self {
 		let storage = Arc::new(SqliteStorage::new(":memory:").unwrap());
 		let key = storage
-			.create_api_key("wire", None, Some("wire-owner"), Some(1))
+			.create_api_key("wire", None, Some("wire-owner"), Some(1), None)
 			.unwrap();
+		Self::with_key(config, storage, key).await
+	}
+	async fn with_key(config: Config, storage: Arc<SqliteStorage>, key: ApiKey) -> Self {
 		let credentials = Arc::new(Credentials::new(storage.clone(), None).unwrap());
 		let limiter = Arc::new(RwLock::new(Arc::new(ProviderLimiter::from_config(&config))));
 		let engine = Arc::new(ProxyEngine::new(
@@ -362,6 +365,43 @@ async fn live_socket_reloads_model_edits_without_rotating_the_key() {
 		hub.storage.get_api_key_by_key(&hub.key.key).unwrap().unwrap().id,
 		hub.key.id
 	);
+}
+
+#[tokio::test]
+async fn deadline_blocks_http_and_an_already_open_socket_without_revoking_the_parent_account() {
+	let db_uri = format!("file:expiry-{}?mode=memory&cache=shared", uuid::Uuid::new_v4());
+	let storage = Arc::new(SqliteStorage::new(&db_uri).unwrap());
+	let control = rusqlite::Connection::open(&db_uri).unwrap();
+	let until = crate::storage::now_unix() as i64 + 3600;
+	let key = storage
+		.create_api_key("guest", None, Some("account"), Some(1), Some(until))
+		.unwrap();
+	let owner = storage
+		.create_api_key("owner", None, Some("account"), Some(1), None)
+		.unwrap();
+	let hub = Hub::with_key(config(), storage, key).await;
+	let mut socket = hub.connect().await;
+	post(&hub, "{", Some(&hub.key.key))
+		.await
+		.error(400, "invalid_request_error");
+	let secret: String = control
+		.query_row("SELECT key FROM api_keys WHERE id=?1", [hub.key.id], |r| r.get(0))
+		.unwrap();
+	assert_ne!(secret, hub.key.key);
+	post(&hub, "{", Some(&secret)).await.error(401, "invalid_request_error");
+	control
+		.execute("UPDATE api_keys SET expires_at=unixepoch() WHERE id=?1", [hub.key.id])
+		.unwrap();
+	socket.send(Message::Text("{".into())).await.unwrap();
+	reply(&mut socket).await.error(401, "invalid_request_error");
+	post(&hub, "{", Some(&hub.key.key))
+		.await
+		.error(401, "invalid_request_error");
+	post(&hub, "{", Some(&owner.key))
+		.await
+		.error(400, "invalid_request_error");
+	let err = hub.engine.recheck_expiring_key(&hub.key).await.unwrap_err();
+	assert!(err.is::<crate::proxy::engine::KeyAuthorizationChanged>());
 }
 
 #[tokio::test]
@@ -760,7 +800,7 @@ async fn native_ping_receives_pong_while_completion_is_pending() {
 	reply(&mut same_owner).await.error(429, "invalid_request_error");
 	let other_key = hub
 		.storage
-		.create_api_key("other", None, Some("other-owner"), Some(1))
+		.create_api_key("other", None, Some("other-owner"), Some(1), None)
 		.unwrap();
 	let mut other_owner = hub.connect_key(&other_key).await;
 	send(&mut other_owner, request("provider-contender")).await;
@@ -859,7 +899,7 @@ async fn live_socket_uses_edited_owner_budget_and_can_leave_saturated_owner() {
 	let mut socket = hub.connect().await; // Capture the original owner at handshake.
 	let peer = hub
 		.storage
-		.create_api_key("peer", None, Some("busy-owner"), Some(1))
+		.create_api_key("peer", None, Some("busy-owner"), Some(1), None)
 		.unwrap();
 	let mut peer_socket = hub.connect_key(&peer).await;
 	send(&mut peer_socket, request("peer-holds-owner")).await;

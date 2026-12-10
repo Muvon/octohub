@@ -20,6 +20,15 @@ use crate::config::{Config, LaneStrategy};
 use crate::proxy::limiter::{OwnerLimiter, ProviderHealth, ProviderLimiter, ProviderRateTracker};
 use crate::storage::{ApiKey, Storage, StoredCompletion, StoredEmbedding};
 
+#[derive(Debug)]
+pub(crate) struct KeyAuthorizationChanged;
+impl std::fmt::Display for KeyAuthorizationChanged {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str("API key expired, revoked, or changed during admission")
+	}
+}
+impl std::error::Error for KeyAuthorizationChanged {}
+
 /// Marker added to model-restriction errors so the HTTP layer can map them
 /// to `403 Forbidden` instead of the generic 400/500.
 pub const MODEL_FORBIDDEN_MARKER: &str = "model_not_allowed_for_key";
@@ -397,6 +406,25 @@ impl ProxyEngine {
 	/// Take a slot in the key's shared owner budget, or fail with the 429
 	/// marker after `[server].owner_queue_timeout_secs`. `None` = key is ungrouped/unlimited —
 	/// hold the returned permit (if any) for the whole upstream call.
+	// A request may spend longer in the owner/provider queues than the life of a machine key.
+	pub(crate) async fn recheck_expiring_key(&self, admitted: &ApiKey) -> Result<()> {
+		if admitted.expires_at.is_none() {
+			return Ok(());
+		}
+		let storage = self.storage.clone();
+		let bearer = admitted.key.clone();
+		let current = tokio::task::spawn_blocking(move || storage.get_api_key_by_key(&bearer)).await??;
+		anyhow::ensure!(
+			current.is_some_and(|key| key.id == admitted.id
+				&& key.status == "active"
+				&& key.owner == admitted.owner
+				&& key.owner_concurrency == admitted.owner_concurrency
+				&& key.allowed_models == admitted.allowed_models),
+			KeyAuthorizationChanged
+		);
+		Ok(())
+	}
+
 	pub(crate) async fn acquire_owner_slot(
 		&self,
 		api_key: &ApiKey,
@@ -844,6 +872,7 @@ impl ProxyEngine {
 				}
 				crate::metrics::record_queue_wait(&provider_name, queue_wait);
 
+				self.recheck_expiring_key(api_key).await?;
 				let upstream_start = std::time::Instant::now();
 				let upstream_timeout = std::time::Duration::from_secs(config.server.upstream_timeout_secs);
 				// Route through the schema-enforcement fallback: a transparent
@@ -1202,6 +1231,7 @@ impl ProxyEngine {
 				}
 				crate::metrics::record_queue_wait(&provider_name, queue_wait);
 
+				self.recheck_expiring_key(api_key).await?;
 				let upstream_start = std::time::Instant::now();
 				let upstream_timeout = std::time::Duration::from_secs(config.server.upstream_timeout_secs);
 				let (embeddings, usage_calc) = tokio::time::timeout(
@@ -1387,6 +1417,7 @@ impl ProxyEngine {
 				}
 				crate::metrics::record_queue_wait(&provider_name, queue_wait);
 
+				self.recheck_expiring_key(api_key).await?;
 				let upstream_start = std::time::Instant::now();
 				let upstream_timeout = std::time::Duration::from_secs(config.server.upstream_timeout_secs);
 				let result = tokio::time::timeout(upstream_timeout, provider.evaluate(request))
@@ -2901,7 +2932,7 @@ mod byok_tests {
 			let env = EnvGuard::set(&[(url_env, format!("http://{address}")), (key_env, "mock-key".into())]);
 			let config: Config = toml::from_str(&format!("[models]\nchain = [\"{provider}:m\"]")).unwrap();
 			let storage = Arc::new(SqliteStorage::new(":memory:").unwrap());
-			let key = storage.create_api_key("key", None, None, None).unwrap();
+			let key = storage.create_api_key("key", None, None, None, None).unwrap();
 			let credentials = Arc::new(Credentials::new(storage.clone(), None).unwrap());
 			let limiter = Arc::new(RwLock::new(Arc::new(ProviderLimiter::from_config(&config))));
 			let config = Arc::new(RwLock::new(Arc::new(config)));
@@ -3018,7 +3049,7 @@ mod byok_tests {
 		.unwrap();
 		let storage = Arc::new(SqliteStorage::new(":memory:").unwrap());
 		let key = storage
-			.create_api_key("account key", None, Some("account"), None)
+			.create_api_key("account key", None, Some("account"), None, None)
 			.unwrap();
 		let encryption_key = base64::engine::general_purpose::STANDARD.encode([1; 32]);
 		let credentials = Arc::new(Credentials::new(storage.clone(), Some(&encryption_key)).unwrap());
@@ -3200,7 +3231,7 @@ mod byok_tests {
 			.unwrap();
 		assert!(response.usage.byok.is_none(), "uncovered faces retain platform routing");
 		let other_key = storage
-			.create_api_key("other owner", None, Some("other"), None)
+			.create_api_key("other owner", None, Some("other"), None, None)
 			.unwrap();
 		let (response, _) = engine
 			.process(request("platform", None), &other_key, None, None)
@@ -3208,7 +3239,7 @@ mod byok_tests {
 			.unwrap();
 		assert!(response.usage.byok.is_none());
 		let restricted_key = storage
-			.create_api_key("denied", Some(&[]), Some("account"), None)
+			.create_api_key("denied", Some(&[]), Some("account"), None, None)
 			.unwrap();
 		assert!(engine
 			.process(request("face", None), &restricted_key, None, None)
@@ -3310,7 +3341,7 @@ mod byok_tests {
 		)
 		.unwrap();
 		let storage = Arc::new(SqliteStorage::new(":memory:").unwrap());
-		let key = storage.create_api_key("key", None, None, None).unwrap();
+		let key = storage.create_api_key("key", None, None, None, None).unwrap();
 		let encryption_key = base64::engine::general_purpose::STANDARD.encode([1; 32]);
 		let credentials = Arc::new(Credentials::new(storage.clone(), Some(&encryption_key)).unwrap());
 		let limiter = Arc::new(RwLock::new(Arc::new(ProviderLimiter::from_config(&config))));
@@ -3434,7 +3465,7 @@ mod byok_tests {
 		)
 		.unwrap();
 		let storage = Arc::new(SqliteStorage::new(":memory:").unwrap());
-		let key = storage.create_api_key("key", None, None, None).unwrap();
+		let key = storage.create_api_key("key", None, None, None, None).unwrap();
 		let credentials = Arc::new(Credentials::new(storage.clone(), None).unwrap());
 		let limiter = Arc::new(RwLock::new(Arc::new(ProviderLimiter::from_config(&config))));
 		let config = Arc::new(RwLock::new(Arc::new(config)));

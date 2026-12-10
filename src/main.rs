@@ -65,8 +65,7 @@ fn load_config(path: Option<String>, bind: Option<&str>) -> anyhow::Result<Confi
 	Ok(config)
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
 	let args = Args::parse();
 	let config = load_config(args.config.clone(), args.bind.as_deref())?;
 	let config_loaded_at = SystemTime::now()
@@ -104,6 +103,21 @@ async fn main() -> anyhow::Result<()> {
 	// Initialize storage from DSN
 	let storage: Arc<dyn Storage> = storage::from_url(&cfg.server.db_url)?;
 	let credentials = Arc::new(auth::Credentials::from_env(storage.clone())?);
+
+	// The synchronous PostgreSQL pool opens and closes clients using its own runtime.
+	// Keep the final storage reference outside the server runtime, including shutdown.
+	serve(args, cfg, config_loaded_at, &storage, credentials)
+}
+
+#[tokio::main]
+async fn serve(
+	args: Args,
+	cfg: Arc<Config>,
+	config_loaded_at: u64,
+	storage: &Arc<dyn Storage>,
+	credentials: Arc<auth::Credentials>,
+) -> anyhow::Result<()> {
+	let storage = storage.clone();
 
 	// Live handles swapped on SIGHUP; requests read a fresh snapshot each time.
 	let config_live: Live<Config> = Arc::new(RwLock::new(cfg.clone()));
@@ -164,6 +178,7 @@ async fn main() -> anyhow::Result<()> {
 
 	let addr: SocketAddr = format!("{}:{}", cfg.server.host, cfg.server.port).parse()?;
 	let listener = server::bind(addr).with_context(|| format!("Failed to bind {addr}"))?;
+	let addr = listener.local_addr()?;
 	let signal = server::shutdown_signal().context("Failed to install shutdown signal handlers")?;
 
 	// Structured startup banner

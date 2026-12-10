@@ -37,6 +37,8 @@ pub(crate) fn decode_chain_json(id: &str, column: &str, raw: &str) -> Result<ser
 /// Stored API key record
 #[derive(Debug, Clone)]
 pub struct ApiKey {
+	/// Exclusive Unix-second deadline. Existing and ordinary keys may have no expiry.
+	pub expires_at: Option<i64>,
 	pub id: i64,
 	pub name: String,
 	/// Full key (only populated on creation)
@@ -246,6 +248,7 @@ pub trait Storage: Send + Sync {
 		allowed_models: Option<&[String]>,
 		owner: Option<&str>,
 		owner_concurrency: Option<u32>,
+		expires_at: Option<i64>,
 	) -> Result<ApiKey>;
 	fn list_api_keys(&self) -> Result<Vec<ApiKey>>;
 	fn get_api_key(&self, id: i64) -> Result<Option<ApiKey>>;
@@ -316,6 +319,64 @@ pub trait Storage: Send + Sync {
 	) -> Result<Vec<UsageRow>>;
 }
 
+// Expiring bearers never expose the backing secret that an older OctoHub would accept directly.
+const LEASE_PREFIX: &str = "ohl1.";
+const LEASE_DOMAIN: &[u8] = b"octohub-expiring-key-v1";
+
+fn lease_mac(secret: &str) -> hmac::Hmac<sha2::Sha256> {
+	use hmac::{KeyInit, Mac};
+	let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
+	mac.update(LEASE_DOMAIN);
+	mac
+}
+
+fn issued_key(id: i64, secret: String, expires_at: Option<i64>) -> String {
+	use hmac::Mac;
+	match expires_at {
+		None => secret,
+		Some(_) => format!(
+			"{LEASE_PREFIX}{id}.{}",
+			hex::encode(lease_mac(&secret).finalize().into_bytes())
+		),
+	}
+}
+
+enum KeyLookup<'a> {
+	Direct(&'a str),
+	Expiring(i64, [u8; 32]),
+}
+
+impl<'a> KeyLookup<'a> {
+	fn parse(bearer: &'a str) -> Option<Self> {
+		let Some(lease) = bearer.strip_prefix(LEASE_PREFIX) else {
+			return Some(Self::Direct(bearer));
+		};
+		let (number, proof) = lease.split_once('.')?;
+		let id = number.parse::<i64>().ok()?;
+		if id <= 0 || number != id.to_string() || proof.len() != 64 || proof.bytes().any(|b| b.is_ascii_uppercase()) {
+			return None;
+		}
+		let mut bytes = [0u8; 32];
+		hex::decode_to_slice(proof, &mut bytes).ok()?;
+		Some(Self::Expiring(id, bytes))
+	}
+	fn selectors(&self) -> (Option<&str>, Option<i64>) {
+		match self {
+			Self::Direct(key) => (Some(key), None),
+			Self::Expiring(id, _) => (None, Some(*id)),
+		}
+	}
+	fn verify(&self, row: Option<ApiKey>, bearer: &str) -> Option<ApiKey> {
+		use hmac::Mac;
+		let mut row = row?;
+		if let Self::Expiring(_, proof) = self {
+			lease_mac(&row.key).verify_slice(proof).ok()?;
+			row.key = bearer.to_owned();
+		}
+		Some(row)
+	}
+}
+
 /// Generate a cryptographically secure API key (32 random bytes, base64url-encoded)
 pub(crate) fn generate_api_key() -> String {
 	let mut bytes = [0u8; 32];
@@ -363,18 +424,9 @@ pub(crate) fn decode_auto_map(raw: Option<String>) -> Option<std::collections::H
 	}
 }
 
-/// Decode an `allowed_models` JSON string back into a list. Invalid JSON
-/// falls back to unrestricted rather than locking the key out — fail open
-/// for a hand-edited DB row beats a 403 for the operator.
-pub(crate) fn decode_allowed_models(raw: Option<String>) -> Option<Vec<String>> {
-	let raw = raw?;
-	match serde_json::from_str::<Vec<String>>(&raw) {
-		Ok(list) => Some(list),
-		Err(err) => {
-			tracing::warn!(error = %err, raw = %raw, "Invalid allowed_models JSON — treating key as unrestricted");
-			None
-		}
-	}
+/// SQL NULL is unrestricted. A malformed policy must never grant unrestricted access.
+pub(crate) fn decode_allowed_models(raw: Option<String>) -> serde_json::Result<Option<Vec<String>>> {
+	raw.as_deref().map(serde_json::from_str).transpose()
 }
 
 /// Encode an optional JSON column. `None` and JSON `null` both store SQL NULL
@@ -387,8 +439,7 @@ pub(crate) fn encode_json_column(value: Option<&serde_json::Value>) -> Option<St
 }
 
 /// Decode an optional JSON column. A hand-edited unparseable row degrades to
-/// `None` rather than failing the read — same fail-open stance as
-/// `decode_allowed_models`.
+/// `None` rather than failing the read. Authorization policies are decoded separately.
 pub(crate) fn decode_json_column(raw: Option<String>) -> Option<serde_json::Value> {
 	let raw = raw?;
 	match serde_json::from_str(&raw) {
@@ -458,5 +509,66 @@ mod error_class_tests {
 		assert_eq!(class, "sqlite ConstraintViolation");
 		assert!(!class.contains("secret-value"));
 		assert_eq!(error_class(&anyhow::anyhow!("plain")), "not a database error");
+	}
+}
+
+#[cfg(test)]
+mod scoped_key_tests {
+	use super::*;
+
+	fn verify(storage: &dyn Storage) -> Result<()> {
+		let now = i64::try_from(now_unix())?;
+		let roster = vec!["auto".to_owned()];
+		let key = storage.create_api_key(
+			"expiry-test",
+			Some(&roster),
+			Some("expiry-owner"),
+			Some(2),
+			Some(now + 60),
+		)?;
+		let active = storage.get_api_key_by_key(&key.key)?.expect("current grant");
+		assert_eq!(active.id, key.id);
+		assert_eq!(active.allowed_models.as_ref(), Some(&roster));
+		assert_eq!(active.expires_at, Some(now + 60));
+		assert_eq!(active.owner_concurrency, Some(2));
+		let expired = storage.create_api_key("expired", None, None, None, Some(now))?;
+		assert!(storage.get_api_key_by_key(&expired.key)?.is_none());
+		assert!(storage
+			.get_api_key_by_key(&format!("ohl1.{}.{}", key.id, "0".repeat(64)))?
+			.is_none());
+		assert!(storage.get_api_key(key.id)?.expect("admin entry").key.is_empty());
+		assert!(storage.revoke_api_key(key.id)?);
+		assert_eq!(
+			storage.get_api_key_by_key(&key.key)?.expect("revoked record").status,
+			"revoked"
+		);
+		Ok(())
+	}
+
+	#[test]
+	fn sqlite_expiring_keys() -> Result<()> {
+		verify(&sqlite::SqliteStorage::new(":memory:")?)
+	}
+
+	#[test]
+	#[ignore = "requires a disposable PostgreSQL database in OCTOHUB_TEST_POSTGRES_URL"]
+	fn postgres_expiring_keys() -> Result<()> {
+		verify(&postgres::PostgresStorage::new(&std::env::var(
+			"OCTOHUB_TEST_POSTGRES_URL",
+		)?)?)
+	}
+
+	#[test]
+	#[ignore = "requires a disposable MySQL database in OCTOHUB_TEST_MYSQL_URL"]
+	fn mysql_expiring_keys() -> Result<()> {
+		verify(&mysql::MysqlStorage::new(&std::env::var("OCTOHUB_TEST_MYSQL_URL")?)?)
+	}
+
+	#[test]
+	fn malformed_model_policy_is_an_error() {
+		assert!(decode_allowed_models(Some("{}".into())).is_err());
+		assert!(decode_allowed_models(Some("[5]".into())).is_err());
+		assert_eq!(decode_allowed_models(None).unwrap(), None);
+		assert_eq!(decode_allowed_models(Some("[]".into())).unwrap(), Some(vec![]));
 	}
 }

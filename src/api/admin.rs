@@ -9,6 +9,10 @@ use crate::storage::{ListFilter, Storage, TimeBucket};
 
 type BoxBody = Full<Bytes>;
 
+async fn database<T: Send + 'static>(op: impl FnOnce() -> anyhow::Result<T> + Send + 'static) -> anyhow::Result<T> {
+	tokio::task::spawn_blocking(op).await?
+}
+
 fn json_response(status: StatusCode, body: serde_json::Value) -> Response<BoxBody> {
 	let body_bytes = serde_json::to_vec(&body).unwrap_or_default();
 	Response::builder()
@@ -84,6 +88,7 @@ pub async fn handle_create_key(
 		owner: Option<String>,
 		#[serde(default)]
 		owner_concurrency: Option<u32>,
+		expires_at: Option<i64>,
 	}
 
 	let create_req: CreateKeyRequest = match serde_json::from_slice(&body_bytes) {
@@ -97,13 +102,24 @@ pub async fn handle_create_key(
 		return error_response(StatusCode::BAD_REQUEST, "Key name must not be empty");
 	}
 
-	let allowed_models = create_req.allowed_models.as_deref();
-	match storage.create_api_key(
-		create_req.name.trim(),
-		allowed_models,
-		create_req.owner.as_deref(),
-		create_req.owner_concurrency,
-	) {
+	if create_req
+		.expires_at
+		.is_some_and(|ts| ts <= 0 || ts as u64 <= crate::storage::now_unix())
+	{
+		return error_response(StatusCode::BAD_REQUEST, "expires_at must be a future Unix timestamp");
+	}
+
+	match database(move || {
+		storage.create_api_key(
+			create_req.name.trim(),
+			create_req.allowed_models.as_deref(),
+			create_req.owner.as_deref(),
+			create_req.owner_concurrency,
+			create_req.expires_at,
+		)
+	})
+	.await
+	{
 		Ok(key) => {
 			// On creation, return the full key (only time it's visible)
 			json_response(StatusCode::CREATED, api_key_response(&key, true))
@@ -155,7 +171,11 @@ pub async fn handle_update_key_owner(
 		}
 	};
 
-	match storage.update_api_key_owner(key_id, update_req.owner.as_deref(), update_req.owner_concurrency) {
+	match database(move || {
+		storage.update_api_key_owner(key_id, update_req.owner.as_deref(), update_req.owner_concurrency)
+	})
+	.await
+	{
 		Ok(true) => json_response(StatusCode::OK, serde_json::json!({"status": "updated"})),
 		Ok(false) => error_response(StatusCode::NOT_FOUND, "API key not found"),
 		Err(e) => {
@@ -178,6 +198,7 @@ fn api_key_response(key: &crate::storage::ApiKey, include_full_key: bool) -> ser
 		"owner": key.owner,
 		"owner_concurrency": key.owner_concurrency,
 		"created_at": key.created_at,
+		"expires_at": key.expires_at,
 	});
 	if include_full_key {
 		body["key"] = serde_json::Value::String(key.key.clone());
@@ -208,7 +229,7 @@ pub async fn handle_list_keys(
 		return *resp;
 	}
 
-	match storage.list_api_keys() {
+	match database(move || storage.list_api_keys()).await {
 		Ok(keys) => {
 			let items: Vec<serde_json::Value> = keys.iter().map(|k| api_key_response(k, false)).collect();
 			json_response(StatusCode::OK, serde_json::json!({ "data": items }))
@@ -231,7 +252,7 @@ pub async fn handle_get_key(
 		return *resp;
 	}
 
-	match storage.get_api_key(key_id) {
+	match database(move || storage.get_api_key(key_id)).await {
 		Ok(Some(k)) => json_response(StatusCode::OK, api_key_response(&k, false)),
 		Ok(None) => error_response(StatusCode::NOT_FOUND, "API key not found"),
 		Err(e) => {
@@ -252,7 +273,7 @@ pub async fn handle_revoke_key(
 		return *resp;
 	}
 
-	match storage.revoke_api_key(key_id) {
+	match database(move || storage.revoke_api_key(key_id)).await {
 		Ok(true) => json_response(StatusCode::OK, serde_json::json!({"status": "revoked"})),
 		Ok(false) => error_response(StatusCode::NOT_FOUND, "API key not found"),
 		Err(e) => {
@@ -297,7 +318,7 @@ pub async fn handle_update_key_models(
 		}
 	};
 
-	match storage.update_api_key_models(key_id, update_req.allowed_models.as_deref()) {
+	match database(move || storage.update_api_key_models(key_id, update_req.allowed_models.as_deref())).await {
 		Ok(true) => json_response(StatusCode::OK, serde_json::json!({"status": "updated"})),
 		Ok(false) => error_response(StatusCode::NOT_FOUND, "API key not found"),
 		Err(e) => {
@@ -320,7 +341,8 @@ pub async fn handle_get_owner_auto(
 		return *resp;
 	}
 
-	match storage.get_owner_auto_map(owner) {
+	let db_owner = owner.to_owned();
+	match database(move || storage.get_owner_auto_map(&db_owner)).await {
 		Ok(map) => json_response(StatusCode::OK, serde_json::json!({ "owner": owner, "map": map })),
 		Err(e) => {
 			tracing::error!(error = %e, "get owner auto map failed");
@@ -380,7 +402,8 @@ pub async fn handle_set_owner_auto(
 		}
 	}
 
-	match storage.set_owner_auto_map(owner, set_req.map.as_ref()) {
+	let db_owner = owner.to_owned();
+	match database(move || storage.set_owner_auto_map(&db_owner, set_req.map.as_ref())).await {
 		Ok(()) => json_response(
 			StatusCode::OK,
 			serde_json::json!({ "status": "updated", "owner": owner }),
@@ -410,7 +433,7 @@ pub async fn handle_usage(
 	let since = params.get("since").and_then(|s| s.parse::<u64>().ok());
 	let until = params.get("until").and_then(|s| s.parse::<u64>().ok());
 
-	match storage.get_usage(&key_ids, bucket, since, until) {
+	match database(move || storage.get_usage(&key_ids, bucket, since, until)).await {
 		Ok(rows) => {
 			let items: Vec<serde_json::Value> = rows
 				.into_iter()
@@ -452,7 +475,7 @@ pub async fn handle_list_completions(
 	let params = parse_query(query);
 	let filter = build_filter(&params);
 
-	match storage.list_completions(&filter) {
+	match database(move || storage.list_completions(&filter)).await {
 		Ok(completions) => {
 			let items: Vec<serde_json::Value> = completions
 				.into_iter()
@@ -494,7 +517,7 @@ pub async fn handle_list_embeddings(
 	let params = parse_query(query);
 	let filter = build_filter(&params);
 
-	match storage.list_embeddings(&filter) {
+	match database(move || storage.list_embeddings(&filter)).await {
 		Ok(embeddings) => {
 			let items: Vec<serde_json::Value> = embeddings
 				.into_iter()
@@ -534,7 +557,7 @@ pub async fn handle_list_evaluations(
 	let params = parse_query(query);
 	let filter = build_filter(&params);
 
-	match storage.list_evaluations(&filter) {
+	match database(move || storage.list_evaluations(&filter)).await {
 		Ok(evaluations) => {
 			let items: Vec<serde_json::Value> = evaluations
 				.into_iter()
@@ -575,7 +598,7 @@ pub async fn handle_list_media(
 	let params = parse_query(query);
 	let filter = build_filter(&params);
 
-	match storage.list_media(&filter) {
+	match database(move || storage.list_media(&filter)).await {
 		Ok(records) => {
 			let items: Vec<serde_json::Value> = records
 				.into_iter()

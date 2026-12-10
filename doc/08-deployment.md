@@ -330,3 +330,8 @@ What's worth backing up:
 
 What's **not** worth backing up: nothing else. Logs go to stdout — if
 you want them persisted, that's a job for your log shipper.
+
+
+### Verify a PostgreSQL deployment
+
+Point `OCTOHUB_TEST_POSTGRES_URL` at a disposable database. Run `cargo test --locked postgres_ -- --ignored` on Unix to exercise expiring keys, owner policies, stored usage, HTTP startup and graceful shutdown. The test creates temporary-purpose keys and usage records in that database. Requests that use the synchronous database driver run on blocking workers. The server opens the pool before starting Tokio and drops its final reference after runtime shutdown.

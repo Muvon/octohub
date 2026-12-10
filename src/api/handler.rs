@@ -193,7 +193,7 @@ pub(super) async fn completion_auth(
 			tracing::warn!(kind = "client", reason = "invalid_token", "auth failed");
 			return Err(Box::new(error_response(
 				StatusCode::UNAUTHORIZED,
-				"Invalid or revoked API key",
+				"Invalid, expired or revoked API key",
 			)));
 		}
 	};
@@ -316,7 +316,7 @@ pub async fn handle_create_embedding(
 		}
 		ClientAuth::Invalid => {
 			tracing::warn!(kind = "client", reason = "invalid_token", "auth failed");
-			return error_response(StatusCode::UNAUTHORIZED, "Invalid or revoked API key");
+			return error_response(StatusCode::UNAUTHORIZED, "Invalid, expired or revoked API key");
 		}
 	};
 	tracing::Span::current().record("api_key_id", api_key.id);
@@ -397,7 +397,7 @@ pub async fn handle_create_evaluation(
 		}
 		ClientAuth::Invalid => {
 			tracing::warn!(kind = "client", reason = "invalid_token", "auth failed");
-			return error_response(StatusCode::UNAUTHORIZED, "Invalid or revoked API key");
+			return error_response(StatusCode::UNAUTHORIZED, "Invalid, expired or revoked API key");
 		}
 	};
 	tracing::Span::current().record("api_key_id", api_key.id);
@@ -464,6 +464,10 @@ pub async fn handle_create_evaluation(
 /// Classify engine errors into HTTP status codes.
 /// Per-key model restriction → 403, bad model/input → 400, otherwise 500.
 fn classify_engine_error(error: &anyhow::Error) -> (StatusCode, String) {
+	if error.is::<crate::proxy::engine::KeyAuthorizationChanged>() {
+		return (StatusCode::UNAUTHORIZED, error.to_string());
+	}
+
 	// Top-level message — used only for classification heuristics and for
 	// client-error responses (where our own marker is the correct user-facing
 	// text). For 500s we surface the full chain below.
@@ -659,7 +663,7 @@ pub async fn handle_chat_completion(
 		}
 		ClientAuth::Invalid => {
 			tracing::warn!(kind = "client", reason = "invalid_token", "auth failed");
-			return error_response(StatusCode::UNAUTHORIZED, "Invalid or revoked API key");
+			return error_response(StatusCode::UNAUTHORIZED, "Invalid, expired or revoked API key");
 		}
 	};
 	tracing::Span::current().record("api_key_id", api_key.id);
@@ -882,7 +886,7 @@ async fn media_auth<B>(
 			tracing::warn!(kind = "client", reason = "invalid_token", "auth failed");
 			Err(Box::new(error_response(
 				StatusCode::UNAUTHORIZED,
-				"Invalid or revoked API key",
+				"Invalid, expired or revoked API key",
 			)))
 		}
 	}
@@ -1461,7 +1465,7 @@ mod tests {
 		for (header, message) in [
 			(None, "Missing API key"),
 			(Some("Basic token".to_string()), "Missing API key"),
-			(Some("Bearer wrong".to_string()), "Invalid or revoked API key"),
+			(Some("Bearer wrong".to_string()), "Invalid, expired or revoked API key"),
 		] {
 			let response = completion_auth(header, storage.clone()).await.unwrap_err();
 			assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
@@ -1471,7 +1475,7 @@ mod tests {
 			);
 		}
 
-		let key = storage.create_api_key("client", None, None, None).unwrap();
+		let key = storage.create_api_key("client", None, None, None, None).unwrap();
 		let header = Some(format!("Bearer {}", key.key));
 		assert_eq!(
 			completion_auth(header.clone(), storage.clone()).await.unwrap().id,
@@ -1482,14 +1486,14 @@ mod tests {
 		assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 		assert_eq!(
 			response_json(*response).await,
-			serde_json::json!({"error": {"message": "Invalid or revoked API key", "type": "invalid_request_error"}})
+			serde_json::json!({"error": {"message": "Invalid, expired or revoked API key", "type": "invalid_request_error"}})
 		);
 	}
 
 	#[tokio::test]
 	async fn completion_from_bytes_preserves_invalid_json_response() {
 		let (engine, _) = models_engine();
-		let key = engine.storage.create_api_key("client", None, None, None).unwrap();
+		let key = engine.storage.create_api_key("client", None, None, None, None).unwrap();
 		let body = b"{";
 		let error = serde_json::from_slice::<CreateCompletionRequest>(body).unwrap_err();
 		let response = completion_from_bytes(body, &key, None, None, engine).await;
@@ -1546,7 +1550,10 @@ mod tests {
 	#[tokio::test]
 	async fn models_list_has_openai_shape_and_shared_schema_capabilities() {
 		let (engine, _) = models_engine();
-		let key = engine.storage.create_api_key("unrestricted", None, None, None).unwrap();
+		let key = engine
+			.storage
+			.create_api_key("unrestricted", None, None, None, None)
+			.unwrap();
 		let response = handle_models(
 			models_request(Some(&format!("Bearer {}", key.key))),
 			engine.clone(),
@@ -1587,7 +1594,7 @@ mod tests {
 		] {
 			let key = engine
 				.storage
-				.create_api_key("scoped", allowed.as_deref(), None, None)
+				.create_api_key("scoped", allowed.as_deref(), None, None, None)
 				.unwrap();
 			let response = handle_models(
 				models_request(Some(&format!("Bearer {}", key.key))),
@@ -1626,7 +1633,10 @@ mod tests {
 	#[tokio::test]
 	async fn models_list_preserves_media_auth_failures() {
 		let (engine, _) = models_engine();
-		let key = engine.storage.create_api_key("revoked", None, None, None).unwrap();
+		let key = engine
+			.storage
+			.create_api_key("revoked", None, None, None, None)
+			.unwrap();
 		engine.storage.revoke_api_key(key.id).unwrap();
 		let revoked = format!("Bearer {}", key.key);
 		for auth in [None, Some("Basic token"), Some("Bearer wrong"), Some(&revoked)] {

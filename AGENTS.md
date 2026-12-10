@@ -57,7 +57,7 @@ Every route below requires an active DB key via `Authorization: Bearer <client-k
 
 ### Auth boundaries and key policy
 
-- Client auth calls `Storage::get_api_key_by_key` and checks `status == "active"`. The database currently stores and matches the raw key, **not a hash**. Creation returns the full generated key; ordinary admin list/get responses expose a hint.
+- Client auth checks the stored key status on every HTTP request and WebSocket message. Ordinary keys match their stored secret. Expiring keys use an ID and HMAC proof. Storage verifies that proof and the exclusive database-clock expiry. Admission checks an expiring key again after waits and before issuing a paid provider call. Admin list/get return the hint and expiry.
 - Admin handlers authenticate against `server.api_key`, overridden by `OCTOHUB_MASTER_KEY`. The master key has no special authority on client routes.
 - **Current limitation:** startup warns that an empty master key disables admin endpoints, but `authenticate_admin` compares tokens directly and its tests explicitly accept `Bearer ` against an empty master key. Do not claim unconditional 401 behavior until the implementation changes.
 - `allowed_models: None` means unrestricted; `Some([])` means deny all. Matching is exact against the requested alias or `provider:model`. Virtual `auto` checks both the requested `auto` and its resolved alias.
@@ -163,7 +163,7 @@ Config and provider concurrency limiter handles are replaced separately. Do not 
 - Storage changes must cover the trait, all three backends, and affected record/filter/usage conversions. Do not implement a feature only in SQLite.
 - Schema setup and additive column upgrades run in backend constructors. Extend their existing idempotent initialization paths for both fresh and existing databases; there is no separate migration runner.
 - Bind SQL values with the backend's parameter APIs. Keep JSON/null behavior aligned using shared encoding/decoding helpers; PostgreSQL uses JSONB and explicit casts where the existing implementation requires them.
-- Preserve the distinction between SQL NULL (unrestricted models) and `[]` (lockout). Current `decode_allowed_models` treats malformed JSON as unrestricted and logs a warning; do not describe it as fail-closed validation.
+- Preserve the distinction between SQL NULL (unrestricted models) and `[]` (lockout). Malformed stored model policies return a storage error and block admission.
 - Usage aggregates span completions, embeddings, media, and evaluations, with key/time filters and optional buckets. Unpriced records contribute no priced amount. Keep `usage.cost` and backend aggregate expressions aligned when touching accounting.
 
 ## Observability

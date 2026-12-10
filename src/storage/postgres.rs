@@ -43,6 +43,7 @@ impl PostgresStorage {
             );
             ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS allowed_models JSONB;
             ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS owner TEXT;
+            ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS expires_at BIGINT;
             ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS owner_concurrency INTEGER;
             CREATE INDEX IF NOT EXISTS idx_api_keys_key ON api_keys(key);
             CREATE INDEX IF NOT EXISTS idx_api_keys_status ON api_keys(status);
@@ -186,35 +187,24 @@ fn build_filter(
 	(clause, params, idx)
 }
 
-/// Pull the `allowed_models` JSONB column out of a row as `Option<Vec<String>>`.
-/// Falls back to `None` (unrestricted) on missing/invalid shapes — fail open
-/// so a hand-edited row can't accidentally lock an operator out.
-fn read_allowed_models(row: &postgres::Row) -> Option<Vec<String>> {
-	let value: Option<serde_json::Value> = row
-		.try_get::<_, Option<serde_json::Value>>("allowed_models")
-		.ok()
-		.flatten();
-	let arr = value?.as_array()?.clone();
-	let list: Vec<String> = arr
-		.into_iter()
-		.filter_map(|v| v.as_str().map(|s| s.to_string()))
-		.collect();
-	Some(list)
-}
-
 /// Read an `ApiKey` without exposing the `key` column.
-fn read_api_key_masked(row: &postgres::Row) -> ApiKey {
-	ApiKey {
+fn read_api_key_masked(row: &postgres::Row) -> Result<ApiKey> {
+	let policy: Option<serde_json::Value> = row.try_get("allowed_models")?;
+	Ok(ApiKey {
 		id: row.get("id"),
 		name: row.get("name"),
 		key: String::new(),
 		key_hint: row.get("key_hint"),
 		status: row.get("status"),
-		allowed_models: read_allowed_models(row),
+		allowed_models: policy
+			.map(serde_json::from_value)
+			.transpose()
+			.context("invalid api_keys.allowed_models")?,
 		owner: row.get("owner"),
 		owner_concurrency: row.get::<_, Option<i32>>("owner_concurrency").map(|v| v as u32),
+		expires_at: row.get("expires_at"),
 		created_at: row.get::<_, i64>("created_at") as u64,
-	}
+	})
 }
 
 fn read_completion(row: &postgres::Row) -> StoredCompletion {
@@ -373,19 +363,23 @@ impl Storage for PostgresStorage {
 		allowed_models: Option<&[String]>,
 		owner: Option<&str>,
 		owner_concurrency: Option<u32>,
+		expires_at: Option<i64>,
 	) -> Result<ApiKey> {
 		let mut client = self.pool.get().context("PostgreSQL connection failed")?;
 		let key = generate_api_key();
-		let key_hint = make_key_hint(&key);
+		let key_hint = make_key_hint(&super::issued_key(0, key.clone(), expires_at));
 		let now = now_unix() as i64;
 		// Encoded as text and cast to jsonb in SQL — keeps the binding type
 		// uniform with the other backends instead of two parallel code paths.
 		let allowed_models_json = encode_allowed_models(allowed_models);
-		let concurrency_i32 = owner_concurrency.map(|c| c as i32);
+		let concurrency_i32 = owner_concurrency
+			.map(i32::try_from)
+			.transpose()
+			.context("owner_concurrency exceeds PostgreSQL integer range")?;
 
 		let row = client.query_one(
-			"INSERT INTO api_keys (name, key, key_hint, status, allowed_models, owner, owner_concurrency, created_at)
-             VALUES ($1, $2, $3, 'active', $4::jsonb, $5, $6, $7) RETURNING id",
+			"INSERT INTO api_keys (name, key, key_hint, status, allowed_models, owner, owner_concurrency, created_at, expires_at)
+             VALUES ($1, $2, $3, 'active', $4::text::jsonb, $5, $6, $7, $8) RETURNING id",
 			&[
 				&name,
 				&key,
@@ -394,6 +388,7 @@ impl Storage for PostgresStorage {
 				&owner,
 				&concurrency_i32,
 				&now,
+				&expires_at,
 			],
 		)?;
 		let id: i64 = row.get(0);
@@ -401,12 +396,13 @@ impl Storage for PostgresStorage {
 		Ok(ApiKey {
 			id,
 			name: name.to_string(),
-			key,
+			key: super::issued_key(id, key, expires_at),
 			key_hint,
 			status: "active".to_string(),
 			allowed_models: allowed_models.map(|m| m.to_vec()),
 			owner: owner.map(str::to_string),
 			owner_concurrency,
+			expires_at,
 			created_at: now as u64,
 		})
 	}
@@ -414,21 +410,21 @@ impl Storage for PostgresStorage {
 	fn list_api_keys(&self) -> Result<Vec<ApiKey>> {
 		let mut client = self.pool.get().context("PostgreSQL connection failed")?;
 		let rows = client.query(
-			"SELECT id, name, key_hint, status, allowed_models, owner, owner_concurrency, created_at \
+			"SELECT id, name, key_hint, status, allowed_models, owner, owner_concurrency, created_at, expires_at \
              FROM api_keys ORDER BY id",
 			&[],
 		)?;
-		Ok(rows.iter().map(read_api_key_masked).collect())
+		rows.iter().map(read_api_key_masked).collect()
 	}
 
 	fn get_api_key(&self, id: i64) -> Result<Option<ApiKey>> {
 		let mut client = self.pool.get().context("PostgreSQL connection failed")?;
 		let rows = client.query(
-			"SELECT id, name, key_hint, status, allowed_models, owner, owner_concurrency, created_at \
+			"SELECT id, name, key_hint, status, allowed_models, owner, owner_concurrency, created_at, expires_at \
              FROM api_keys WHERE id = $1",
 			&[&id],
 		)?;
-		Ok(rows.first().map(read_api_key_masked))
+		rows.first().map(read_api_key_masked).transpose()
 	}
 
 	fn revoke_api_key(&self, id: i64) -> Result<bool> {
@@ -445,7 +441,7 @@ impl Storage for PostgresStorage {
 		// Text-encoded + ::jsonb cast, same shape as create_api_key.
 		let allowed_models_json = encode_allowed_models(allowed_models);
 		let affected = client.execute(
-			"UPDATE api_keys SET allowed_models = $1::jsonb WHERE id = $2 AND status = 'active'",
+			"UPDATE api_keys SET allowed_models = $1::text::jsonb WHERE id = $2 AND status = 'active'",
 			&[&allowed_models_json, &id],
 		)?;
 		Ok(affected > 0)
@@ -453,7 +449,10 @@ impl Storage for PostgresStorage {
 
 	fn update_api_key_owner(&self, id: i64, owner: Option<&str>, owner_concurrency: Option<u32>) -> Result<bool> {
 		let mut client = self.pool.get().context("PostgreSQL connection failed")?;
-		let concurrency_i32 = owner_concurrency.map(|c| c as i32);
+		let concurrency_i32 = owner_concurrency
+			.map(i32::try_from)
+			.transpose()
+			.context("owner_concurrency exceeds PostgreSQL integer range")?;
 		let affected = client.execute(
 			"UPDATE api_keys SET owner = $1, owner_concurrency = $2 WHERE id = $3 AND status = 'active'",
 			&[&owner, &concurrency_i32, &id],
@@ -474,7 +473,7 @@ impl Storage for PostgresStorage {
 				let json = encode_auto_map(m);
 				let now = now_unix() as i64;
 				client.execute(
-					"INSERT INTO owner_auto_models (owner, map, updated_at) VALUES ($1, $2::jsonb, $3) \
+					"INSERT INTO owner_auto_models (owner, map, updated_at) VALUES ($1, $2::text::jsonb, $3) \
                      ON CONFLICT (owner) DO UPDATE SET map = EXCLUDED.map, updated_at = EXCLUDED.updated_at",
 					&[&owner, &json, &now],
 				)?;
@@ -487,23 +486,26 @@ impl Storage for PostgresStorage {
 	}
 
 	fn get_api_key_by_key(&self, key: &str) -> Result<Option<ApiKey>> {
+		let Some(lookup) = super::KeyLookup::parse(key) else {
+			return Ok(None);
+		};
+		let (raw, id) = lookup.selectors();
+
 		let mut client = self.pool.get().context("PostgreSQL connection failed")?;
 		let rows = client.query(
-			"SELECT id, name, key, key_hint, status, allowed_models, owner, owner_concurrency, created_at \
-             FROM api_keys WHERE key = $1",
-			&[&key],
+			"SELECT id, name, key, key_hint, status, allowed_models, owner, owner_concurrency, created_at, expires_at \
+             FROM api_keys WHERE (key = $1 AND expires_at IS NULL) OR (id = $2 AND expires_at > EXTRACT(EPOCH FROM clock_timestamp()))",
+			&[&raw,&id],
 		)?;
-		Ok(rows.first().map(|row| ApiKey {
-			id: row.get("id"),
-			name: row.get("name"),
-			key: row.get("key"),
-			key_hint: row.get("key_hint"),
-			status: row.get("status"),
-			allowed_models: read_allowed_models(row),
-			owner: row.get("owner"),
-			owner_concurrency: row.get::<_, Option<i32>>("owner_concurrency").map(|v| v as u32),
-			created_at: row.get::<_, i64>("created_at") as u64,
-		}))
+		let row = rows
+			.first()
+			.map(|r| -> Result<_> {
+				let mut key = read_api_key_masked(r)?;
+				key.key = r.try_get("key")?;
+				Ok(key)
+			})
+			.transpose()?;
+		Ok(lookup.verify(row, key))
 	}
 
 	fn store_completion(&self, completion: &StoredCompletion) -> Result<()> {
@@ -684,7 +686,7 @@ impl Storage for PostgresStorage {
 		let completed_at = record.completed_at.map(|v| v as i64);
 		client.execute(
             "INSERT INTO media (id, api_key_id, task, status, input_model, resolved_model, provider, request, handle, result, usage, warnings, error, created_at, completed_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb, $10::jsonb, $11::jsonb, $12::jsonb, $13::jsonb, $14, $15)",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8::text::jsonb, $9::text::jsonb, $10::text::jsonb, $11::text::jsonb, $12::text::jsonb, $13::text::jsonb, $14, $15)",
             &[
                 &record.id,
                 &record.api_key_id,
@@ -721,8 +723,8 @@ impl Storage for PostgresStorage {
 		// another instance) must not touch it.
 		let updated = client.execute(
 			&format!(
-				"UPDATE media SET status = $1, handle = $2::jsonb, result = $3::jsonb, usage = $4::jsonb, \
-                 warnings = $5::jsonb, error = $6::jsonb, completed_at = $7 \
+				"UPDATE media SET status = $1, handle = $2::text::jsonb, result = $3::text::jsonb, usage = $4::text::jsonb, \
+                 warnings = $5::text::jsonb, error = $6::text::jsonb, completed_at = $7 \
                  WHERE id = $8 AND status NOT IN ({TERMINAL_MEDIA_STATUSES_SQL})"
 			),
 			&[
@@ -800,7 +802,7 @@ impl Storage for PostgresStorage {
 			Some(TimeBucket::Day) => "(created_at / 86400) * 86400",
 			Some(TimeBucket::Week) => "(created_at / 604800) * 604800",
 			Some(TimeBucket::Month) => "(created_at / 2592000) * 2592000",
-			None => "0",
+			None => "0::bigint",
 		};
 
 		let (where_clause, filter_params, _) = build_filter(key_ids, since, until);
@@ -808,8 +810,8 @@ impl Storage for PostgresStorage {
 		let compl_sql = format!(
 			"SELECT api_key_id, {bucket} AS period, \
              COUNT(*) AS cnt, \
-             COALESCE(SUM((usage->>'input_tokens')::bigint), 0) AS inp, \
-             COALESCE(SUM((usage->>'output_tokens')::bigint), 0) AS outp, \
+             COALESCE(SUM((usage->>'input_tokens')::bigint), 0)::bigint AS inp, \
+             COALESCE(SUM((usage->>'output_tokens')::bigint), 0)::bigint AS outp, \
              COALESCE(SUM((usage->>'cost')::double precision), 0.0) AS cost \
              FROM completions{where_clause} \
              GROUP BY api_key_id, period",
@@ -820,7 +822,7 @@ impl Storage for PostgresStorage {
 		let emb_sql = format!(
 			"SELECT api_key_id, {bucket} AS period, \
              COUNT(*) AS cnt, \
-             COALESCE(SUM((usage->>'input_tokens')::bigint), 0) AS inp, \
+             COALESCE(SUM((usage->>'input_tokens')::bigint), 0)::bigint AS inp, \
              COALESCE(SUM((usage->>'cost')::double precision), 0.0) AS cost \
              FROM embeddings{where_clause} \
              GROUP BY api_key_id, period",
@@ -831,8 +833,8 @@ impl Storage for PostgresStorage {
 		let eval_sql = format!(
 			"SELECT api_key_id, {bucket} AS period, \
              COUNT(*) AS cnt, \
-             COALESCE(SUM((usage->>'input_tokens')::bigint), 0) AS inp, \
-             COALESCE(SUM((usage->>'output_tokens')::bigint), 0) AS outp, \
+             COALESCE(SUM((usage->>'input_tokens')::bigint), 0)::bigint AS inp, \
+             COALESCE(SUM((usage->>'output_tokens')::bigint), 0)::bigint AS outp, \
              COALESCE(SUM((usage->>'cost')::double precision), 0.0) AS cost \
              FROM evaluations{where_clause} \
              GROUP BY api_key_id, period",
@@ -985,5 +987,62 @@ impl Storage for PostgresStorage {
 
 		results.sort_by(|a, b| a.period.cmp(&b.period).then(a.key_id.cmp(&b.key_id)));
 		Ok(results)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use serde_json::json;
+
+	#[test]
+	#[ignore = "requires a disposable PostgreSQL database in OCTOHUB_TEST_POSTGRES_URL"]
+	fn postgres_owner_policy_and_billed_usage() -> Result<()> {
+		let db = PostgresStorage::new(&std::env::var("OCTOHUB_TEST_POSTGRES_URL")?)?;
+		let owner = uuid::Uuid::new_v4().to_string();
+		let key = db.create_api_key("usage", None, Some(&owner), Some(2), Some(now_unix() as i64 + 60))?;
+		let map = HashMap::from([("chat".to_owned(), "test".to_owned())]);
+		db.set_owner_auto_map(&owner, Some(&map))?;
+		assert_eq!(db.get_owner_auto_map(&owner)?, Some(map));
+		let mut media = StoredMedia {
+			id: uuid::Uuid::new_v4().to_string(),
+			api_key_id: key.id,
+			task: "image_generation".into(),
+			status: "pending".into(),
+			input_model: "test".into(),
+			resolved_model: "test".into(),
+			provider: "test".into(),
+			request: json!({"prompt":"image"}),
+			handle: Some(json!({"id":1})),
+			result: None,
+			usage: None,
+			warnings: None,
+			error: Some(serde_json::Value::Null),
+			created_at: now_unix(),
+			completed_at: None,
+		};
+		db.store_media(&media)?;
+		assert!(db.get_media(&media.id, key.id)?.unwrap().error.is_none());
+		media.status = "succeeded".into();
+		media.completed_at = Some(now_unix());
+		media.usage = Some(json!({"cost":0.25}));
+		assert!(db.update_media(&media)?);
+		db.store_embedding(&StoredEmbedding {
+			id: uuid::Uuid::new_v4().to_string(),
+			api_key_id: key.id,
+			input_model: "test".into(),
+			resolved_model: "test".into(),
+			provider: "test".into(),
+			input: json!(["sample"]),
+			usage: json!({"input_tokens":4,"cost":0.125}),
+			created_at: now_unix(),
+		})?;
+		for bucket in [None, Some(TimeBucket::Hour)] {
+			let rows = db.get_usage(&[key.id], bucket, None, None)?;
+			assert_eq!(rows.len(), 1);
+			assert_eq!(rows[0].total_input_tokens, 4);
+			assert_eq!(rows[0].total_cost, 0.375);
+		}
+		Ok(())
 	}
 }

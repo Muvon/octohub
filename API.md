@@ -708,7 +708,7 @@ Authorization: Bearer <master-key>
 
 ### POST /v1/admin/keys
 
-Create a new client API key.
+Create a new client API key. A key with an expiry is returned once as an opaque bearer. The database clock governs expiry for each HTTP request, each message on open WebSockets, and paid calls that waited for admission. A provider request already submitted can finish after expiry.
 
 #### Request
 
@@ -724,6 +724,7 @@ Create a new client API key.
 | Field | Type | Required | Description |
 |---|---|---|---|
 | `name` | string | ✅ | Human-readable label for this key (e.g. `"mobile-app"`, `"ci-pipeline"`). |
+| `expires_at` | integer | — | Exclusive Unix timestamp in seconds, in the future at issuance. Omit for ordinary persistent keys. |
 | `allowed_models` | string[] | — | Whitelist of `model` values this key may request. Match is exact against the `model` field as sent — either an alias from `[models]`/`[embedding_models]` or a raw `provider:model` string. Omit the field for an unrestricted key. Requests to a non-allowed model return `403 Forbidden`. |
 | `owner` | string | — | Opaque grouping label (e.g. the tenant/account id in YOUR system). All keys sharing an owner share one in-flight request budget — see `owner_concurrency`. Omit for an ungrouped key. |
 | `owner_concurrency` | int | — | Max in-flight requests (completions + embeddings together) shared by ALL keys with this `owner`. A saturated budget queues a request up to 30s, then returns `429 Too Many Requests`. Omit or `0` = unlimited. |

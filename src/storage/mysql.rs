@@ -49,6 +49,7 @@ impl MysqlStorage {
 		)?;
 		// Additive migration for older deployments. Not all MySQL versions
 		// support `ADD COLUMN IF NOT EXISTS`, so we probe information_schema.
+		ensure_column(&mut conn, "api_keys", "expires_at", "BIGINT NULL")?;
 		ensure_column(&mut conn, "api_keys", "allowed_models", "JSON NULL AFTER status")?;
 		ensure_column(&mut conn, "api_keys", "owner", "VARCHAR(64) NULL AFTER allowed_models")?;
 		ensure_column(
@@ -215,18 +216,24 @@ fn build_filter(key_ids: &[i64], since: Option<u64>, until: Option<u64>) -> (Str
 
 /// Read an `ApiKey` from a row without exposing the `key` column (used by
 /// list/get endpoints where the full key must never leave the database).
-fn read_api_key_masked(row: mysql::Row) -> ApiKey {
-	ApiKey {
-		id: row.get("id").unwrap_or_default(),
-		name: row.get("name").unwrap_or_default(),
+fn read_api_key_masked(row: mysql::Row) -> Result<ApiKey> {
+	Ok(ApiKey {
+		id: row.get_opt("id").context("missing api_keys.id")??,
+		name: row.get_opt("name").context("missing api_keys.name")??,
 		key: String::new(),
-		key_hint: row.get("key_hint").unwrap_or_default(),
-		status: row.get("status").unwrap_or_default(),
-		allowed_models: decode_allowed_models(row.get("allowed_models").unwrap_or_default()),
-		owner: row.get("owner").unwrap_or_default(),
-		owner_concurrency: row.get("owner_concurrency").unwrap_or_default(),
-		created_at: row.get("created_at").unwrap_or_default(),
-	}
+		key_hint: row.get_opt("key_hint").context("missing api_keys.key_hint")??,
+		status: row.get_opt("status").context("missing api_keys.status")??,
+		allowed_models: decode_allowed_models(
+			row.get_opt("allowed_models")
+				.context("missing api_keys.allowed_models")??,
+		)?,
+		owner: row.get_opt("owner").context("missing api_keys.owner")??,
+		owner_concurrency: row
+			.get_opt("owner_concurrency")
+			.context("missing api_keys.owner_concurrency")??,
+		expires_at: row.get_opt("expires_at").context("missing api_keys.expires_at")??,
+		created_at: row.get_opt("created_at").context("missing api_keys.created_at")??,
+	})
 }
 
 fn read_completion(row: mysql::Row) -> Result<StoredCompletion> {
@@ -421,16 +428,17 @@ impl Storage for MysqlStorage {
 		allowed_models: Option<&[String]>,
 		owner: Option<&str>,
 		owner_concurrency: Option<u32>,
+		expires_at: Option<i64>,
 	) -> Result<ApiKey> {
 		let mut conn = self.pool.get_conn()?;
 		let key = generate_api_key();
-		let key_hint = make_key_hint(&key);
+		let key_hint = make_key_hint(&super::issued_key(0, key.clone(), expires_at));
 		let now = now_unix();
 		let allowed_models_json = encode_allowed_models(allowed_models);
 
 		conn.exec_drop(
-			"INSERT INTO api_keys (name, `key`, key_hint, status, allowed_models, owner, owner_concurrency, created_at)
-             VALUES (?, ?, ?, 'active', ?, ?, ?, ?)",
+			"INSERT INTO api_keys (name, `key`, key_hint, status, allowed_models, owner, owner_concurrency, created_at, expires_at)
+             VALUES (?, ?, ?, 'active', ?, ?, ?, ?, ?)",
 			(
 				name,
 				&key,
@@ -439,20 +447,22 @@ impl Storage for MysqlStorage {
 				owner,
 				owner_concurrency,
 				now,
+				expires_at,
 			),
 		)?;
 
-		let id: i64 = conn.query_first("SELECT LAST_INSERT_ID()")?.unwrap_or(0);
+		let id = i64::try_from(conn.last_insert_id()).context("api_keys.id exceeds signed storage range")?;
 
 		Ok(ApiKey {
 			id,
 			name: name.to_string(),
-			key,
+			key: super::issued_key(id, key, expires_at),
 			key_hint,
 			status: "active".to_string(),
 			allowed_models: allowed_models.map(|m| m.to_vec()),
 			owner: owner.map(str::to_string),
 			owner_concurrency,
+			expires_at,
 			created_at: now,
 		})
 	}
@@ -460,20 +470,20 @@ impl Storage for MysqlStorage {
 	fn list_api_keys(&self) -> Result<Vec<ApiKey>> {
 		let mut conn = self.pool.get_conn()?;
 		let rows: Vec<mysql::Row> = conn.query(
-			"SELECT id, name, key_hint, status, allowed_models, owner, owner_concurrency, created_at \
+			"SELECT id, name, key_hint, status, allowed_models, owner, owner_concurrency, created_at, expires_at \
              FROM api_keys ORDER BY id",
 		)?;
-		Ok(rows.into_iter().map(read_api_key_masked).collect())
+		rows.into_iter().map(read_api_key_masked).collect()
 	}
 
 	fn get_api_key(&self, id: i64) -> Result<Option<ApiKey>> {
 		let mut conn = self.pool.get_conn()?;
 		let row: Option<mysql::Row> = conn.exec_first(
-			"SELECT id, name, key_hint, status, allowed_models, owner, owner_concurrency, created_at \
+			"SELECT id, name, key_hint, status, allowed_models, owner, owner_concurrency, created_at, expires_at \
              FROM api_keys WHERE id = ?",
 			(id,),
 		)?;
-		Ok(row.map(read_api_key_masked))
+		row.map(read_api_key_masked).transpose()
 	}
 
 	fn revoke_api_key(&self, id: i64) -> Result<bool> {
@@ -555,23 +565,26 @@ impl Storage for MysqlStorage {
 	}
 
 	fn get_api_key_by_key(&self, key: &str) -> Result<Option<ApiKey>> {
+		let Some(lookup) = super::KeyLookup::parse(key) else {
+			return Ok(None);
+		};
+		let (raw, id) = lookup.selectors();
+
 		let mut conn = self.pool.get_conn()?;
 		let row: Option<mysql::Row> = conn.exec_first(
-			"SELECT id, name, `key`, key_hint, status, allowed_models, owner, owner_concurrency, created_at \
-             FROM api_keys WHERE `key` = ?",
-			(key,),
+			"SELECT id, name, `key`, key_hint, status, allowed_models, owner, owner_concurrency, created_at, expires_at \
+             FROM api_keys WHERE (`key` = ? AND expires_at IS NULL) OR (id = ? AND expires_at > UNIX_TIMESTAMP())",
+			(raw,id),
 		)?;
-		Ok(row.map(|r| ApiKey {
-			id: r.get("id").unwrap_or_default(),
-			name: r.get("name").unwrap_or_default(),
-			key: r.get("key").unwrap_or_default(),
-			key_hint: r.get("key_hint").unwrap_or_default(),
-			status: r.get("status").unwrap_or_default(),
-			allowed_models: decode_allowed_models(r.get("allowed_models").unwrap_or_default()),
-			owner: r.get("owner").unwrap_or_default(),
-			owner_concurrency: r.get("owner_concurrency").unwrap_or_default(),
-			created_at: r.get("created_at").unwrap_or_default(),
-		}))
+		let row = row
+			.map(|r| -> Result<_> {
+				let secret = r.get_opt("key").context("missing api_keys.key")??;
+				let mut key = read_api_key_masked(r)?;
+				key.key = secret;
+				Ok(key)
+			})
+			.transpose()?;
+		Ok(lookup.verify(row, key))
 	}
 
 	fn store_completion(&self, completion: &StoredCompletion) -> Result<()> {
@@ -1035,7 +1048,7 @@ mod tests {
 			eprintln!("skipped: OCTOHUB_TEST_MYSQL_URL is not set");
 			return;
 		};
-		let open = storage.create_api_key("unrestricted", None, None, None).unwrap();
+		let open = storage.create_api_key("unrestricted", None, None, None, None).unwrap();
 		let found = storage
 			.get_api_key_by_key(&open.key)
 			.unwrap()
@@ -1046,7 +1059,9 @@ mod tests {
 		assert_eq!(storage.get_api_key(open.id).unwrap().unwrap().allowed_models, None);
 		assert!(storage.list_api_keys().unwrap().iter().any(|k| k.id == open.id));
 
-		let locked = storage.create_api_key("locked", Some(&[][..]), None, None).unwrap();
+		let locked = storage
+			.create_api_key("locked", Some(&[][..]), None, None, None)
+			.unwrap();
 		let found = storage.get_api_key_by_key(&locked.key).unwrap().unwrap();
 		assert_eq!(
 			found.allowed_models,
@@ -1068,7 +1083,7 @@ mod tests {
 		const OWNERS: [&str; 8] = [
 			"race-a", "race-b", "race-c", "race-d", "race-e", "race-f", "race-g", "race-h",
 		];
-		let key = storage.create_api_key("race", None, None, None).unwrap();
+		let key = storage.create_api_key("race", None, None, None, None).unwrap();
 		let storage = &storage;
 		std::thread::scope(|scope| {
 			for owner in OWNERS {

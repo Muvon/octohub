@@ -400,6 +400,7 @@ impl ProxyEngine {
 					})?;
 
 				let started = Instant::now();
+				self.recheck_expiring_key(api_key).await?;
 				let operation = submit(&request, &config, &provider_name, &resolved_model).await?;
 				drop(permit);
 				anyhow::Ok((operation, started.elapsed()))
@@ -1348,7 +1349,7 @@ mod tests {
 		)
 		.unwrap();
 		let storage = Arc::new(SqliteStorage::new(":memory:").unwrap());
-		let key = storage.create_api_key("key", None, None, None).unwrap();
+		let key = storage.create_api_key("key", None, None, None, None).unwrap();
 		let credentials = Arc::new(Credentials::new(storage.clone(), None).unwrap());
 		let limiter = Arc::new(ProviderLimiter::from_config(&config));
 		let engine = ProxyEngine::new(
@@ -1765,7 +1766,7 @@ mod tests {
 			("OPENROUTER_API_KEY", "sweep-key".into()),
 		]);
 		let (engine, storage) = engine_with_storage();
-		let key = storage.create_api_key("key", None, None, None).unwrap();
+		let key = storage.create_api_key("key", None, None, None, None).unwrap();
 		for row in [
 			live_video_row("med_done", "vid-done", key.id, 10 * 60),
 			live_video_row("med_fresh", "vid-done", key.id, 30),

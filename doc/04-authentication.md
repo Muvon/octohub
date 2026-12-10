@@ -62,7 +62,7 @@ this by default.
 (`src/auth.rs:22`–`31`):
 
 1. Extract the bearer token.
-2. Look it up in the `api_keys` table by the stored hash.
+2. For an ordinary key, look up its stored secret. For an expiring key, look up its ID, verify its authentication code, and compare the expiry with the database clock.
 3. If the row is found **and** its `status == "active"`, return
    `ClientAuth::Ok(key)`. Otherwise return `ClientAuth::Invalid`.
 4. Revoked keys (`status == "revoked"`) behave identically to keys that
@@ -79,14 +79,12 @@ completion/embedding row that gets persisted.
    reads return only `key_hint` (a masked suffix, e.g. `"…xY9z"`).
 2. **Active** by default. Stored with `status = "active"` and
    `allowed_models` either `NULL` (unrestricted) or a list.
-3. **Revoked** via `POST /v1/admin/keys/:id/revoke`. Sets
+3. **Expired** when the database clock reaches the optional Unix timestamp `expires_at`. OctoHub rechecks expiring keys at admission after queue waits and before dispatching a paid call. Each subsequent WebSocket message needs a current credential.
+4. **Revoked** via `POST /v1/admin/keys/:id/revoke`. Sets
    `status = "revoked"`. Revocation is **immediate and non-reversible**
    in the current schema — there is no "unrevoke" endpoint.
 
-The key is 32 bytes of OS randomness, URL-safe-base64-encoded with no
-padding and **no prefix** — a 43-character token (`generate_api_key` at
-`src/storage/mod.rs:149`). 256 bits of entropy; the hint is the last 4
-characters.
+An ordinary key contains 32 random bytes encoded as unpadded base64url. An expiring key is an opaque bearer derived from a separate 32-byte random secret. The last four characters identify either kind in admin views.
 
 ## Per-key model allow-lists
 

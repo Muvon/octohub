@@ -134,6 +134,7 @@ impl SqliteStorage {
 		// `ADD COLUMN IF NOT EXISTS`, so we probe PRAGMA table_info first.
 		ensure_column(&conn, "api_keys", "allowed_models", "TEXT")?;
 		ensure_column(&conn, "api_keys", "owner", "TEXT")?;
+		ensure_column(&conn, "api_keys", "expires_at", "INTEGER")?;
 		ensure_column(&conn, "api_keys", "owner_concurrency", "INTEGER")?;
 
 		Ok(Self { conn: Mutex::new(conn) })
@@ -277,6 +278,11 @@ fn read_credentials(conn: &Connection, owner: &str) -> Result<Vec<Credential>> {
 	Ok(rows)
 }
 
+fn key_models(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Option<Vec<String>>> {
+	decode_allowed_models(row.get(column)?)
+		.map_err(|e| rusqlite::Error::FromSqlConversionFailure(column, rusqlite::types::Type::Text, Box::new(e)))
+}
+
 impl Storage for SqliteStorage {
 	fn has_credentials(&self) -> Result<bool> {
 		let conn = lock_conn(&self.conn)?;
@@ -321,17 +327,18 @@ impl Storage for SqliteStorage {
 		allowed_models: Option<&[String]>,
 		owner: Option<&str>,
 		owner_concurrency: Option<u32>,
+		expires_at: Option<i64>,
 	) -> Result<ApiKey> {
 		let conn = lock_conn(&self.conn)?;
 		let key = generate_api_key();
-		let key_hint = make_key_hint(&key);
+		let key_hint = make_key_hint(&super::issued_key(0, key.clone(), expires_at));
 		let now = now_unix();
 		let allowed_models_json = encode_allowed_models(allowed_models);
 
 		conn.execute(
-			"INSERT INTO api_keys (name, key, key_hint, status, allowed_models, owner, owner_concurrency, created_at)
-             VALUES (?1, ?2, ?3, 'active', ?4, ?5, ?6, ?7)",
-			rusqlite::params![name, key, key_hint, allowed_models_json, owner, owner_concurrency, now],
+			"INSERT INTO api_keys (name, key, key_hint, status, allowed_models, owner, owner_concurrency, created_at, expires_at)
+             VALUES (?1, ?2, ?3, 'active', ?4, ?5, ?6, ?7, ?8)",
+			rusqlite::params![name, key, key_hint, allowed_models_json, owner, owner_concurrency, now, expires_at],
 		)?;
 
 		let id = conn.last_insert_rowid();
@@ -339,12 +346,13 @@ impl Storage for SqliteStorage {
 		Ok(ApiKey {
 			id,
 			name: name.to_string(),
-			key,
+			key: super::issued_key(id, key, expires_at),
 			key_hint,
 			status: "active".to_string(),
 			allowed_models: allowed_models.map(|m| m.to_vec()),
 			owner: owner.map(str::to_string),
 			owner_concurrency,
+			expires_at,
 			created_at: now,
 		})
 	}
@@ -352,7 +360,7 @@ impl Storage for SqliteStorage {
 	fn list_api_keys(&self) -> Result<Vec<ApiKey>> {
 		let conn = lock_conn(&self.conn)?;
 		let mut stmt = conn.prepare(
-			"SELECT id, name, key_hint, status, allowed_models, owner, owner_concurrency, created_at \
+			"SELECT id, name, key_hint, status, allowed_models, owner, owner_concurrency, created_at, expires_at \
              FROM api_keys ORDER BY id",
 		)?;
 		let rows = stmt.query_map([], |row| {
@@ -362,9 +370,10 @@ impl Storage for SqliteStorage {
 				key: String::new(), // Never expose full key in list
 				key_hint: row.get(2)?,
 				status: row.get(3)?,
-				allowed_models: decode_allowed_models(row.get(4)?),
+				allowed_models: key_models(row, 4)?,
 				owner: row.get(5)?,
 				owner_concurrency: row.get(6)?,
+				expires_at: row.get(8)?,
 				created_at: row.get(7)?,
 			})
 		})?;
@@ -374,7 +383,7 @@ impl Storage for SqliteStorage {
 	fn get_api_key(&self, id: i64) -> Result<Option<ApiKey>> {
 		let conn = lock_conn(&self.conn)?;
 		conn.query_row(
-			"SELECT id, name, key_hint, status, allowed_models, owner, owner_concurrency, created_at \
+			"SELECT id, name, key_hint, status, allowed_models, owner, owner_concurrency, created_at, expires_at \
              FROM api_keys WHERE id = ?1",
 			rusqlite::params![id],
 			|row| {
@@ -384,9 +393,10 @@ impl Storage for SqliteStorage {
 					key: String::new(),
 					key_hint: row.get(2)?,
 					status: row.get(3)?,
-					allowed_models: decode_allowed_models(row.get(4)?),
+					allowed_models: key_models(row, 4)?,
 					owner: row.get(5)?,
 					owner_concurrency: row.get(6)?,
+					expires_at: row.get(8)?,
 					created_at: row.get(7)?,
 				})
 			},
@@ -455,11 +465,16 @@ impl Storage for SqliteStorage {
 	}
 
 	fn get_api_key_by_key(&self, key: &str) -> Result<Option<ApiKey>> {
+		let Some(lookup) = super::KeyLookup::parse(key) else {
+			return Ok(None);
+		};
+		let (raw, id) = lookup.selectors();
+
 		let conn = lock_conn(&self.conn)?;
-		conn.query_row(
-			"SELECT id, name, key, key_hint, status, allowed_models, owner, owner_concurrency, created_at \
-             FROM api_keys WHERE key = ?1",
-			rusqlite::params![key],
+		let row = conn.query_row(
+			"SELECT id, name, key, key_hint, status, allowed_models, owner, owner_concurrency, created_at, expires_at \
+             FROM api_keys WHERE (key = ?1 AND expires_at IS NULL) OR (id = ?2 AND expires_at > unixepoch())",
+			rusqlite::params![raw,id],
 			|row| {
 				Ok(ApiKey {
 					id: row.get(0)?,
@@ -467,15 +482,16 @@ impl Storage for SqliteStorage {
 					key: row.get(2)?,
 					key_hint: row.get(3)?,
 					status: row.get(4)?,
-					allowed_models: decode_allowed_models(row.get(5)?),
+					allowed_models: key_models(row, 5)?,
 					owner: row.get(6)?,
 					owner_concurrency: row.get(7)?,
+					expires_at: row.get(9)?,
 					created_at: row.get(8)?,
 				})
 			},
 		)
-		.optional()
-		.map_err(Into::into)
+		.optional()?;
+		Ok(lookup.verify(row, key))
 	}
 
 	fn store_completion(&self, completion: &StoredCompletion) -> Result<()> {
@@ -1002,7 +1018,7 @@ mod tests {
 	}
 
 	fn create_test_key(storage: &SqliteStorage) -> ApiKey {
-		storage.create_api_key("test-key", None, None, None).unwrap()
+		storage.create_api_key("test-key", None, None, None, None).unwrap()
 	}
 
 	fn make_stored_completion(
@@ -1034,7 +1050,7 @@ mod tests {
 	#[test]
 	fn test_create_api_key() {
 		let storage = create_test_storage();
-		let key = storage.create_api_key("my-app", None, None, None).unwrap();
+		let key = storage.create_api_key("my-app", None, None, None, None).unwrap();
 		assert_eq!(key.name, "my-app");
 		assert_eq!(key.status, "active");
 		assert!(!key.key.is_empty());
@@ -1046,7 +1062,9 @@ mod tests {
 	fn test_create_api_key_with_allowed_models() {
 		let storage = create_test_storage();
 		let allowed = vec!["gpt".to_string(), "openai:gpt-4o".to_string()];
-		let key = storage.create_api_key("scoped", Some(&allowed), None, None).unwrap();
+		let key = storage
+			.create_api_key("scoped", Some(&allowed), None, None, None)
+			.unwrap();
 		assert_eq!(key.allowed_models.as_deref(), Some(allowed.as_slice()));
 		assert!(key.is_model_allowed("gpt"));
 		assert!(key.is_model_allowed("openai:gpt-4o"));
@@ -1056,7 +1074,7 @@ mod tests {
 	#[test]
 	fn test_create_api_key_unrestricted_by_default() {
 		let storage = create_test_storage();
-		let key = storage.create_api_key("open", None, None, None).unwrap();
+		let key = storage.create_api_key("open", None, None, None, None).unwrap();
 		assert!(key.allowed_models.is_none());
 		assert!(key.is_model_allowed("anything"));
 	}
@@ -1067,7 +1085,9 @@ mod tests {
 		// (get_api_key_by_key) and confirm the JSON survived the round trip.
 		let storage = create_test_storage();
 		let allowed = vec!["haiku".to_string(), "sonnet".to_string()];
-		let created = storage.create_api_key("scoped", Some(&allowed), None, None).unwrap();
+		let created = storage
+			.create_api_key("scoped", Some(&allowed), None, None, None)
+			.unwrap();
 		let fetched = storage.get_api_key_by_key(&created.key).unwrap().unwrap();
 		assert_eq!(fetched.allowed_models.as_deref(), Some(allowed.as_slice()));
 	}
@@ -1104,8 +1124,8 @@ mod tests {
 	#[test]
 	fn test_list_api_keys_hides_full_key() {
 		let storage = create_test_storage();
-		storage.create_api_key("key-1", None, None, None).unwrap();
-		storage.create_api_key("key-2", None, None, None).unwrap();
+		storage.create_api_key("key-1", None, None, None, None).unwrap();
+		storage.create_api_key("key-2", None, None, None, None).unwrap();
 		let keys = storage.list_api_keys().unwrap();
 		assert_eq!(keys.len(), 2);
 		assert!(keys[0].key.is_empty()); // Full key not exposed
@@ -1115,7 +1135,7 @@ mod tests {
 	#[test]
 	fn test_get_api_key() {
 		let storage = create_test_storage();
-		let created = storage.create_api_key("my-app", None, None, None).unwrap();
+		let created = storage.create_api_key("my-app", None, None, None, None).unwrap();
 		let fetched = storage.get_api_key(created.id).unwrap().unwrap();
 		assert_eq!(fetched.name, "my-app");
 		assert!(fetched.key.is_empty()); // Full key not exposed in get
@@ -1124,7 +1144,7 @@ mod tests {
 	#[test]
 	fn test_revoke_api_key() {
 		let storage = create_test_storage();
-		let key = storage.create_api_key("my-app", None, None, None).unwrap();
+		let key = storage.create_api_key("my-app", None, None, None, None).unwrap();
 		assert!(storage.revoke_api_key(key.id).unwrap());
 		// Second revoke returns false (already revoked)
 		assert!(!storage.revoke_api_key(key.id).unwrap());
@@ -1135,7 +1155,7 @@ mod tests {
 	#[test]
 	fn test_get_api_key_by_key() {
 		let storage = create_test_storage();
-		let created = storage.create_api_key("my-app", None, None, None).unwrap();
+		let created = storage.create_api_key("my-app", None, None, None, None).unwrap();
 		let found = storage.get_api_key_by_key(&created.key).unwrap().unwrap();
 		assert_eq!(found.id, created.id);
 		assert_eq!(found.name, "my-app");
@@ -1323,8 +1343,8 @@ mod tests {
 	#[test]
 	fn test_list_completions_filtered() {
 		let storage = create_test_storage();
-		let key1 = storage.create_api_key("app-1", None, None, None).unwrap();
-		let key2 = storage.create_api_key("app-2", None, None, None).unwrap();
+		let key1 = storage.create_api_key("app-1", None, None, None, None).unwrap();
+		let key2 = storage.create_api_key("app-2", None, None, None, None).unwrap();
 
 		storage
 			.store_completion(&make_stored_completion("c1", key1.id, None, "a", "b"))
@@ -1416,7 +1436,7 @@ mod tests {
 	fn media_is_scoped_to_its_owning_key() {
 		let storage = create_test_storage();
 		let owner = create_test_key(&storage);
-		let other = storage.create_api_key("other-key", None, None, None).unwrap();
+		let other = storage.create_api_key("other-key", None, None, None, None).unwrap();
 
 		storage
 			.store_media(&make_stored_media("med_1", owner.id, "queued"))
@@ -1490,7 +1510,7 @@ mod tests {
 	fn list_media_filters_by_key_and_orders_newest_first() {
 		let storage = create_test_storage();
 		let key = create_test_key(&storage);
-		let other = storage.create_api_key("other-key", None, None, None).unwrap();
+		let other = storage.create_api_key("other-key", None, None, None, None).unwrap();
 
 		let mut older = make_stored_media("med_old", key.id, "succeeded");
 		older.created_at = 1700000000;
