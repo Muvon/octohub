@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.18.1] - 2026-12-16
+
+### 🔄 Other Changes
+
+1 maintenance, dependency, and tooling update not listed individually.
+
 ## [0.18.0] - 2026-12-12
 
 API-key authentication now supports expiration.
