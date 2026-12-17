@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.18.2] - 2026-12-17
+
+Prompt-cache keys are now scoped by provider and session, and omitted for non-OpenAI providers.
+
+### ✨ New Features & Enhancements
+
+- **proxy**: scope prompt-cache keys by provider and session `91240ed6`
+
+### 🔧 Improvements & Optimizations
+
+- **release**: use shared Rust toolchain action `cfeccef7`
+- **release**: pin Rust toolchain in release workflow `2d69f7cd`
+
+### 🐛 Bug Fixes & Stability
+
+- **proxy**: omit prompt cache keys for non-OpenAI providers `cf0f4403`
+
 ## [0.18.1] - 2026-12-16
 
 ### 🔄 Other Changes
