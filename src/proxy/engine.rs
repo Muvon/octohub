@@ -13,6 +13,7 @@ use octolib::llm::{
 	OutputFormat, ProviderFactory, ReasoningEffort, ResponseMode, SourceType, StructuredOutputRequest, ThinkingBlock,
 	VideoAttachment, VideoData,
 };
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::api::types::*;
@@ -716,6 +717,8 @@ impl ProxyEngine {
 			.find(|m| m.cached)
 			.is_some_and(|m| m.cache_ttl.as_deref() == Some(LONG_CACHE_TTL));
 
+		// Stateful adapters need the same session ID that a successful request will store.
+		let session_id = inherited_session_id.unwrap_or_else(|| format!("sess_{}", Uuid::new_v4().simple()));
 		let cooldown = std::time::Duration::from_secs(config.server.provider_error_cooldown_secs);
 		let (provider_name, resolved_model, provider, mut provider_response, upstream_duration) = loop {
 			let (provider_name, resolved_model) = if byok {
@@ -788,7 +791,14 @@ impl ProxyEngine {
 						})
 						.collect::<Vec<_>>()
 				});
-				let mut params = ChatCompletionParams::new(&messages, &resolved_model, req.max_output_tokens);
+				let mut params = completion_params(
+					&messages,
+					provider.name(),
+					&resolved_model,
+					req.max_output_tokens,
+					api_key.id,
+					&session_id,
+				);
 
 				if let Some(credential) = credential {
 					params = params.with_api_key(credential.key.clone());
@@ -1100,9 +1110,6 @@ impl ProxyEngine {
 
 		// 9. Store for observability. Use resolved_prev_id (None if chain didn't
 		// resolve) so we never persist a link to an unknown ID.
-		// session_id comes from the chain tail — no extra DB query needed.
-		let session_id = inherited_session_id.unwrap_or_else(|| format!("sess_{}", Uuid::new_v4().simple()));
-
 		let mut stored_output = serde_json::to_value(&output).unwrap_or(serde_json::Value::Null);
 		if let Some(provider_items) = stored_provider_items(&provider_response.exchange.response) {
 			stored_output
@@ -1857,6 +1864,31 @@ fn attach_thinking_to_assistant(messages: &mut Vec<Message>, text: String) {
 	let mut msg = Message::assistant("");
 	msg.thinking = Some(ThinkingBlock::new(&text));
 	messages.push(msg);
+}
+
+fn completion_params(
+	messages: &[Message],
+	provider: &str,
+	model: &str,
+	max_output_tokens: u32,
+	api_key_id: i64,
+	session_id: &str,
+) -> ChatCompletionParams {
+	let mut digest = Sha256::new();
+	if provider == "openai" {
+		// Independent requests from the same key can still share a reusable prefix.
+		digest.update(b"octohub/prompt-cache-key/openai/v1\0");
+		digest.update(api_key_id.to_be_bytes());
+	} else {
+		// Stateful consumers like ChatGPT must not share turn state across lanes or chains.
+		digest.update(b"octohub/prompt-cache-key/session/v1\0");
+		digest.update(api_key_id.to_be_bytes());
+		for field in [session_id, provider, model] {
+			digest.update((field.len() as u64).to_be_bytes());
+			digest.update(field.as_bytes());
+		}
+	}
+	ChatCompletionParams::new(messages, model, max_output_tokens).with_prompt_cache_key(hex::encode(digest.finalize()))
 }
 
 /// Reject the request if `api_key.allowed_models` is set and `model` isn't
@@ -2862,6 +2894,7 @@ mod byok_tests {
 		statuses: std::collections::HashMap<String, u16>,
 		// 200 bodies by path, for lanes that do not speak the chat-completions shape.
 		replies: std::collections::HashMap<String, serde_json::Value>,
+		responses_sse: Option<serde_json::Value>,
 		requests: Vec<(String, String)>,
 		bodies: Vec<serde_json::Value>,
 	}
@@ -2893,12 +2926,18 @@ mod byok_tests {
                             let auth = req.headers().get("Authorization").map(|h| h.to_str().unwrap().to_owned()).unwrap_or_default();
                             let body = req.collect().await.unwrap().to_bytes();
                             assert!(!String::from_utf8_lossy(&body).contains("owner-private"));
-                            let (status, reply) = {
+                            let (status, reply, responses_sse) = {
                                 let mut state = state.lock().unwrap();
                                 state.requests.push((path.clone(), auth.clone()));
 								state.bodies.push(serde_json::from_slice(&body).unwrap());
-                                (state.statuses.get(&path).copied().unwrap_or(200), state.replies.get(&path).cloned())
+                                (state.statuses.get(&path).copied().unwrap_or(200), state.replies.get(&path).cloned(), state.responses_sse.clone())
                             };
+                            if let (200, Some(response)) = (status, responses_sse) {
+                                let event = serde_json::json!({"type":"response.completed", "response":response});
+                                return Ok::<_, std::convert::Infallible>(hyper::Response::builder().status(status)
+                                    .header("content-type", "text/event-stream")
+                                    .body(Full::new(bytes::Bytes::from(format!("data: {event}\n\n")))).unwrap());
+                            }
                             let body = if status == 200 {
                                 reply.unwrap_or_else(|| serde_json::json!({"id":"mock", "object":"chat.completion", "created":1_700_000_000, "model":"glm-5", "choices":[{"index":0,"message":{"role":"assistant","content":"hello"},"finish_reason":"stop"}],
                                     "usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12,"cost":0.01}}))
@@ -2954,6 +2993,88 @@ mod byok_tests {
 		}
 	}
 
+	#[test]
+	fn chatgpt_prompt_cache_key_isolates_turn_state_by_key_chain_and_lane() {
+		// ChatGPT has a fixed upstream URL; exercise the shared adapter input offline.
+		let key = |provider, model, api_key_id, session_id| {
+			completion_params(&[], provider, model, 100, api_key_id, session_id)
+				.prompt_cache_key
+				.expect("ChatGPT dispatch is missing prompt_cache_key")
+		};
+		let root = key("chatgpt", "gpt-5", 42, "sess_a");
+		assert_eq!(root, key("chatgpt", "gpt-5", 42, "sess_a"));
+		assert_ne!(root, key("chatgpt", "gpt-5", 43, "sess_a"));
+		assert_ne!(root, key("chatgpt", "gpt-5", 42, "sess_b"));
+		assert_ne!(root, key("chatgpt", "gpt-5-mini", 42, "sess_a"));
+		assert_ne!(root, key("openai", "gpt-5", 42, "sess_a"));
+		assert_ne!(root, key("xai", "gpt-5", 42, "sess_a"));
+	}
+
+	#[tokio::test]
+	async fn openai_prompt_cache_key_is_stable_per_authenticated_key() {
+		let h = ChainHarness::new("openai", "OPENAI_API_URL", "OPENAI_API_KEY").await;
+		// The adapter prefers OAuth when both values exist, so keep those credentials fake too.
+		let _oauth = EnvGuard::set(&[
+			("OPENAI_OAUTH_ACCESS_TOKEN", "mock-key".into()),
+			("OPENAI_OAUTH_ACCOUNT_ID", "mock-account".into()),
+		]);
+		h.upstream.lock().unwrap().responses_sse = Some(serde_json::json!({
+			"id": "resp1", "status": "completed",
+			"output": [{"type":"message", "content":[{"type":"output_text", "text":"hello"}]}],
+			"usage": {"input_tokens":10, "output_tokens":2, "total_tokens":12}
+		}));
+		let other_key = h.storage.create_api_key("other", None, None, None, None).unwrap();
+		let (root, _) = h
+			.engine
+			.process(request("openai:gpt-5", None), &h.key, None, None)
+			.await
+			.unwrap();
+		let classic: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+			"model": "openai:gpt-5",
+			"messages": [{"role": "user", "content": "hello"}]
+		}))
+		.unwrap();
+		let cases = [
+			(request("openai:gpt-5", Some(&root.id)), &h.key),
+			(classic.into(), &h.key),
+			(request("openai:gpt-5", Some("missing")), &h.key),
+			// Chain lookup is currently by completion ID, not scoped by the key.
+			(request("openai:gpt-5", Some(&root.id)), &other_key),
+		];
+		let mut stored = vec![h.storage.get_completion(&root.id).unwrap().unwrap()];
+		for (req, key) in cases {
+			let (response, _) = h.engine.process(req, key, None, None).await.unwrap();
+			stored.push(h.storage.get_completion(&response.id).unwrap().unwrap());
+		}
+		let [root, linked, unrelated, unknown, different_key] = stored.as_slice() else {
+			panic!("expected five stored completions");
+		};
+		assert_eq!(linked.session_id, root.session_id);
+		assert_eq!(different_key.session_id, root.session_id);
+		assert_eq!(unrelated.previous_completion_id, None);
+		assert_ne!(unrelated.session_id, root.session_id);
+		assert_eq!(unknown.previous_completion_id, None);
+		assert_ne!(unknown.session_id, root.session_id);
+
+		let upstream = h.upstream.lock().unwrap();
+		assert_eq!(upstream.requests, vec![("/".into(), "Bearer mock-key".into()); 5]);
+		let keys: Vec<_> = upstream
+			.bodies
+			.iter()
+			.map(|body| {
+				assert_eq!(body["stream"], true);
+				let key = body["prompt_cache_key"]
+					.as_str()
+					.expect("OpenAI request is missing prompt_cache_key");
+				assert_eq!(key.len(), 64);
+				assert!(key.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+				key
+			})
+			.collect();
+		assert_eq!(keys[..4], [keys[0]; 4]);
+		assert_ne!(keys[0], keys[4]);
+	}
+
 	#[tokio::test]
 	async fn unknown_previous_completion_id_uses_inline_input_without_dangling_parent() {
 		let h = ChainHarness::new("cerebras", "CEREBRAS_API_URL", "CEREBRAS_API_KEY").await;
@@ -2966,6 +3087,7 @@ mod byok_tests {
 		assert_eq!(stored.previous_completion_id, None);
 		let upstream = h.upstream.lock().unwrap();
 		assert_eq!(upstream.bodies.len(), 1);
+		assert!(upstream.bodies[0].get("prompt_cache_key").is_none());
 		assert_eq!(
 			upstream.bodies[0]["messages"],
 			serde_json::json!([{"role":"user", "content":"hello"}])
@@ -3494,8 +3616,10 @@ mod byok_tests {
 		let upstream = upstream.lock().unwrap();
 		assert_eq!(upstream.requests.len(), 1);
 		assert_eq!(upstream.requests[0].0, "/anthropic");
-		assert_eq!(upstream.bodies.last().unwrap()["max_tokens"], 0);
-		assert_ne!(upstream.bodies.last().unwrap()["stream"], true);
+		let body = upstream.bodies.last().unwrap();
+		assert!(body.get("prompt_cache_key").is_none());
+		assert_eq!(body["max_tokens"], 0);
+		assert_ne!(body["stream"], true);
 		assert_eq!(ping.usage.cache_read_tokens, Some(900));
 		assert!(storage.get_completion(&ping.id).unwrap().is_some());
 		server.abort();

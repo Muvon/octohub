@@ -136,6 +136,18 @@ Practical effects:
   provider call, so the model never answers with stored history silently cut.
 - **The chain is loaded once per request.**
 
+### Upstream prompt-cache keys
+
+OctoHub derives opaque keys itself. OpenAI requests reuse one key per
+authenticated OctoHub API key, even across separate chains and classic chat
+requests. On OpenAI models before GPT-5.6 this can help route reusable prefixes;
+on GPT-5.6 and later the key separates cache accounting, not routing.
+
+ChatGPT uses a key scoped to the authenticated API key, conversation chain, and
+resolved provider/model because it also uses the key for session and turn
+state. Adapters that do not support this hint omit it; their native cache
+controls are unchanged. A key does not guarantee a cache hit.
+
 ### Cache pre-warm (`cache_prewarm`)
 
 `"cache_prewarm": true` keeps a conversation's prompt cache alive while the

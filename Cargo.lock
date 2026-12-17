@@ -2016,9 +2016,9 @@ dependencies = [
 
 [[package]]
 name = "octolib"
-version = "0.61.1"
+version = "0.61.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f24ecc6d785cc8948947ae1e095c4c47e25ac9017ab8c4da6fc8831b638d96a4"
+checksum = "4a0c900c24e6685a7fd5a7cfbf9e31ed5bec28e7f5de1202eff189a697f505ae"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2038,7 +2038,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tiktoken-rs",
  "tokio",
- "toml_edit 0.25.21+spec-1.1.0",
+ "toml_edit 0.25.22+spec-1.1.0",
  "tower",
  "tracing",
  "uuid",
@@ -3441,9 +3441,9 @@ dependencies = [
 
 [[package]]
 name = "toml_edit"
-version = "0.25.21+spec-1.1.0"
+version = "0.25.22+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "88497dab46de5bf343ec66b05c251e48c6213f3e9170c70a70a823f7abe886a4"
+checksum = "6b9e2f174230a9e221833335599d494f42b5888d57ba05bad4ea1eea52708a79"
 dependencies = [
  "indexmap",
  "toml_datetime 1.1.3+spec-1.1.0",
