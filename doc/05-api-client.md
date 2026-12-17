@@ -143,9 +143,8 @@ authenticated OctoHub API key, even across separate chains and classic chat
 requests. On OpenAI models before GPT-5.6 this can help route reusable prefixes;
 on GPT-5.6 and later the key separates cache accounting, not routing.
 
-ChatGPT uses a key scoped to the authenticated API key, conversation chain, and
-resolved provider/model because it also uses the key for session and turn
-state. Adapters that do not support this hint omit it; their native cache
+OctoHub does not set this hint for other providers, including ChatGPT, where
+reusing it across sibling turns could share turn state. Provider-native cache
 controls are unchanged. A key does not guarantee a cache hit.
 
 ### Cache pre-warm (`cache_prewarm`)
