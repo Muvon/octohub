@@ -11,7 +11,8 @@ octolib = { version = "0.61.2", default-features = false, features = ["llm", "em
 # octolib = { path = "../octolib", default-features = false, features = ["llm", "embeddings", "media", "evaluation"] }
 tokio = { version = "1", features = ["full"] }
 hyper = { version = "1", features = ["server", "http1", "http2"] }
-hyper-util = { version = "0.1.22", features = ["tokio", "server-auto", "server-graceful", "http1", "http2"] }
+# Pinned: 0.1.22 dropped the protocol sniff that server.rs's idle-close handling and tests rely on.
+hyper-util = { version = "=0.1.21", features = ["tokio", "server-auto", "server-graceful", "http1", "http2"] }
 http-body-util = "0.1"
 bytes = "1"
 tokio-tungstenite = { version = "0.27", default-features = false, features = ["handshake", "connect"] }
