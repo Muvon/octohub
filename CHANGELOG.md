@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.18.3] - 2026-12-19
+
+### 🔄 Other Changes
+
+1 maintenance, dependency, and tooling update not listed individually.
+
 ## [0.18.2] - 2026-12-17
 
 Prompt-cache keys are now scoped by provider and session, and omitted for non-OpenAI providers.
