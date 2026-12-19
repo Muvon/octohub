@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.18.4] - 2026-12-19
+
+Protocol sniffing is preserved by pinning hyper-util.
+
+### 🐛 Bug Fixes & Stability
+
+- **dependencies**: pin hyper-util to preserve protocol sniffing `85884328`
+
+### 🔄 Other Changes
+
+1 maintenance, dependency, and tooling update not listed individually.
+
 ## [0.18.3] - 2026-12-19
 
 ### 🔄 Other Changes
