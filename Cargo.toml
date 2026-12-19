@@ -11,7 +11,7 @@ octolib = { version = "0.61.2", default-features = false, features = ["llm", "em
 # octolib = { path = "../octolib", default-features = false, features = ["llm", "embeddings", "media", "evaluation"] }
 tokio = { version = "1", features = ["full"] }
 hyper = { version = "1", features = ["server", "http1", "http2"] }
-hyper-util = { version = "0.1", features = ["tokio", "server-auto", "server-graceful", "http1", "http2"] }
+hyper-util = { version = "0.1.22", features = ["tokio", "server-auto", "server-graceful", "http1", "http2"] }
 http-body-util = "0.1"
 bytes = "1"
 tokio-tungstenite = { version = "0.27", default-features = false, features = ["handshake", "connect"] }
@@ -19,7 +19,7 @@ futures-util = { version = "0.3", features = ["sink"] }
 toml = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rusqlite = { version = "0.35", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }
 mysql = { version = "28", default-features = false, features = ["minimal", "native-tls"] }
 postgres = { version = "0.19", features = ["with-serde_json-1"] }
 r2d2 = "0.8"
