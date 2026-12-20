@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.19.1] - 2026-12-20
+
+Tool call metadata is now preserved when completion chains are rebuilt, so chained requests keep their tool call details intact.
+
+### 🐛 Bug Fixes & Stability
+
+- **proxy**: preserve tool call meta across chain rebuilds `fa485148`
+
 ## [0.19.0] - 2026-12-20
 
 Added a POST /v1/tokens endpoint for counting tokens.
