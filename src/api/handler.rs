@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use anyhow::Context;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::{Request, Response, StatusCode};
@@ -16,6 +17,7 @@ use crate::proxy::engine::{
 };
 use crate::storage::Storage;
 use octolib::evaluation::EvaluationError;
+use octolib::llm::ProviderFactory;
 
 type BoxBody = Full<Bytes>;
 
@@ -1334,6 +1336,112 @@ pub async fn handle_models<B>(
 	json_response(StatusCode::OK, serde_json::json!({"object": "list", "data": data}))
 }
 
+/// Largest `text` POST /v1/tokens counts. The upstream counting endpoints are
+/// free but rate limited, and a count only informs a size check, so a few
+/// hundred KB (about 100K tokens) covers any real prompt without letting one
+/// call tie a lane up on a book-length body.
+const MAX_COUNT_TEXT_BYTES: usize = 400_000;
+
+/// Providers whose octolib adapter has a token counting endpoint. A model with
+/// one of these lanes is counted exactly; any other lane would only fail, so
+/// `/v1/tokens` skips it and estimates locally instead.
+const COUNTING_PROVIDERS: [&str; 3] = ["anthropic", "openai", "google-studio"];
+
+#[derive(serde::Deserialize)]
+struct CountTokensRequest {
+	model: String,
+	text: String,
+}
+
+/// POST /v1/tokens — input token count of `text`. Answers
+/// `{"model", "input_tokens", "exact"}`: `exact` is true when the model's own
+/// maker counted it (a lane in [`COUNTING_PROVIDERS`]), false when the model has
+/// no such lane and the count is a cl100k_base estimate from the local
+/// tokenizer. A failed maker call is a 502, never silently an estimate. Admin
+/// key only; never reaches the engine, so nothing is stored or metered.
+pub async fn handle_tokens<B>(req: Request<B>, engine: Arc<ProxyEngine>) -> Response<BoxBody>
+where
+	B: hyper::body::Body,
+	B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+	let config = engine.config();
+	let header = auth_header(&req);
+	if !authenticate_admin(header.as_deref(), &config.server.api_key) {
+		let reason = if header.as_deref().and_then(|h| h.strip_prefix("Bearer ")).is_some() {
+			"invalid_token"
+		} else {
+			"missing_token"
+		};
+		tracing::warn!(kind = "admin", reason = reason, "auth failed");
+		return error_response(StatusCode::UNAUTHORIZED, "Invalid or missing admin API key");
+	}
+
+	let body_bytes = match read_body(req, MAX_REQUEST_BODY_BYTES).await {
+		Ok(bytes) => bytes,
+		Err(response) => return *response,
+	};
+	let count_req: CountTokensRequest = match serde_json::from_slice(&body_bytes) {
+		Ok(r) => r,
+		Err(e) => {
+			return error_response(StatusCode::BAD_REQUEST, &format!("Invalid request JSON: {}", e));
+		}
+	};
+	if count_req.text.len() > MAX_COUNT_TEXT_BYTES {
+		return error_response(
+			StatusCode::PAYLOAD_TOO_LARGE,
+			&format!("text exceeds {} bytes", MAX_COUNT_TEXT_BYTES),
+		);
+	}
+
+	// Lanes in the order they are written, not rotated: the same model must always be counted by the same lane.
+	let candidates = match config.ordered_model_candidates(&count_req.model) {
+		Ok(candidates) => candidates,
+		Err(e) => return error_response(StatusCode::NOT_FOUND, &e.to_string()),
+	};
+	let counting_lane = candidates.iter().find(|(provider, _)| {
+		COUNTING_PROVIDERS
+			.iter()
+			.any(|name| provider.eq_ignore_ascii_case(name))
+	});
+
+	let counted = match counting_lane {
+		Some((provider_name, upstream_model)) => {
+			async {
+				let provider = ProviderFactory::create_provider(provider_name)
+					.with_context(|| format!("Provider '{}' not available", provider_name))?;
+				provider
+					.count_input_tokens(upstream_model, &count_req.text)
+					.await
+					.map(|tokens| (tokens, true))
+			}
+			.await
+		}
+		// Tokenizing up to MAX_COUNT_TEXT_BYTES is CPU work: keep it off the async workers.
+		None => {
+			let text = count_req.text;
+			tokio::task::spawn_blocking(move || octolib::count_tokens(&text) as u64)
+				.await
+				.context("local token count failed")
+				.map(|tokens| (tokens, false))
+		}
+	};
+	match counted {
+		Ok((input_tokens, exact)) => json_response(
+			StatusCode::OK,
+			serde_json::json!({"model": count_req.model, "input_tokens": input_tokens, "exact": exact}),
+		),
+		Err(e) => {
+			tracing::error!(error = ?e, "token count failed");
+			engine_error_response(
+				&e,
+				StatusCode::BAD_GATEWAY,
+				&e.to_string(),
+				config.server.expose_upstream_errors,
+			)
+		}
+	}
+}
+
 /// GET /v1/media/models — capability and pricing discovery.
 pub async fn handle_media_models(
 	req: Request<hyper::body::Incoming>,
@@ -1431,6 +1539,45 @@ mod tests {
 
 	async fn response_json(response: Response<BoxBody>) -> serde_json::Value {
 		serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap()
+	}
+
+	fn tokens_request(auth: Option<&str>, body: serde_json::Value) -> Request<Full<Bytes>> {
+		let mut request = Request::builder().method("POST").uri("/v1/tokens");
+		if let Some(auth) = auth {
+			request = request.header("Authorization", auth);
+		}
+		request.body(Full::new(Bytes::from(body.to_string()))).unwrap()
+	}
+
+	#[tokio::test]
+	async fn tokens_route_answers_only_the_admin_key_and_known_models() {
+		let (engine, _) = models_engine();
+		let client = engine.storage.create_api_key("client", None, None, None, None).unwrap();
+		let admin = "Bearer master-secret";
+		let body = |model: &str| serde_json::json!({"model": model, "text": "hello"});
+
+		for auth in [
+			None,
+			Some(format!("Bearer {}", client.key)),
+			Some("Bearer wrong".to_string()),
+		] {
+			let response = handle_tokens(tokens_request(auth.as_deref(), body("qwen")), engine.clone()).await;
+			assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+		}
+
+		let response = handle_tokens(tokens_request(Some(admin), body("missing")), engine.clone()).await;
+		assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+		let response = handle_tokens(tokens_request(Some(admin), body("qwen")), engine.clone()).await;
+		assert_eq!(response.status(), StatusCode::OK);
+		let counted = response_json(response).await;
+		assert_eq!(counted["model"], "qwen");
+		assert_eq!(counted["exact"], false);
+		assert!(counted["input_tokens"].as_u64().unwrap() > 0);
+
+		let oversize = serde_json::json!({"model": "qwen", "text": "x".repeat(MAX_COUNT_TEXT_BYTES + 1)});
+		let response = handle_tokens(tokens_request(Some(admin), oversize), engine.clone()).await;
+		assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
 	}
 
 	#[test]

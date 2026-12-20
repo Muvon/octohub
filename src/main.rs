@@ -363,6 +363,7 @@ async fn route(
 				api::websocket::handle_upgrade(req, engine, storage, effective_remote.clone()).await
 			}
 			(Method::POST, "/v1/chat/completions") => api::handler::handle_chat_completion(req, engine, storage).await,
+			(Method::POST, "/v1/tokens") => api::handler::handle_tokens(req, engine).await,
 			(Method::POST, "/v1/embeddings") => api::handler::handle_create_embedding(req, engine, storage).await,
 			(Method::POST, "/v1/evaluations") => api::handler::handle_create_evaluation(req, engine, storage).await,
 			(Method::POST, "/v1/images/generations") => {
