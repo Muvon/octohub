@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.19.0] - 2026-12-20
+
+Added a POST /v1/tokens endpoint for counting tokens.
+
+### ✨ New Features & Enhancements
+
+- **api**: add POST /v1/tokens token counting endpoint `8e1b2053`
+
 ## [0.18.4] - 2026-12-19
 
 Protocol sniffing is preserved by pinning hyper-util.
