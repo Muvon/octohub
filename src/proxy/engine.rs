@@ -1117,6 +1117,7 @@ impl ProxyEngine {
 				.expect("output serializes as an array")
 				.push(provider_items);
 		}
+		store_tool_call_meta(&mut stored_output, &provider_response.exchange.response);
 
 		let mut stored = StoredCompletion {
 			id: completion_id,
@@ -1575,11 +1576,15 @@ impl ProxyEngine {
 							// Parse arguments string back to JSON value
 							let args_value: serde_json::Value =
 								serde_json::from_str(&arguments).unwrap_or(serde_json::json!({}));
-							tool_calls.push(serde_json::json!({
+							let mut tool_call = serde_json::json!({
 								"id": call_id,
 								"name": name,
 								"arguments": args_value,
-							}));
+							});
+							if let Some(meta) = item.get("meta") {
+								tool_call["meta"] = meta.clone();
+							}
+							tool_calls.push(tool_call);
 						}
 						OutputItem::Reasoning { content, .. } => {
 							let text: String = content
@@ -1627,6 +1632,28 @@ fn stored_provider_items(exchange_response: &serde_json::Value) -> Option<serde_
 		"provider": captured["provider"],
 		"items": captured["items"],
 	}))
+}
+
+/// Copies each tool call's provider `meta` from the exchange onto its stored
+/// function_call item. Gemini puts the thought signature of a call there and
+/// answers 400 to a replayed call without it, so a chain rebuild must hand it
+/// back. Stored-only, like `provider_items`.
+fn store_tool_call_meta(stored_output: &mut serde_json::Value, exchange_response: &serde_json::Value) {
+	let Some(calls) = exchange_response.get("tool_calls").and_then(|calls| calls.as_array()) else {
+		return;
+	};
+	let items = stored_output.as_array_mut().expect("output serializes as an array");
+	for call in calls {
+		let Some(meta) = call.get("meta").filter(|meta| !meta.is_null()) else {
+			continue;
+		};
+		if let Some(item) = items
+			.iter_mut()
+			.find(|item| item["type"] == "function_call" && item["call_id"] == call["id"])
+		{
+			item["meta"] = meta.clone();
+		}
+	}
 }
 
 /// Build an octolib `Message` from an input message, extracting plain text
@@ -3557,6 +3584,27 @@ mod byok_tests {
 		assert_eq!(
 			messages[0].provider_items,
 			Some(serde_json::json!({"provider": "anthropic", "items": items}))
+		);
+	}
+
+	#[tokio::test]
+	async fn chain_rebuild_hands_stored_tool_call_meta_back_on_the_tool_call() {
+		let h = ChainHarness::new("together", "TOGETHER_API_URL", "TOGETHER_API_KEY").await;
+		let meta = serde_json::json!({"extra_content": {"google": {"thought_signature": "sig"}}});
+		let mut stored_output = serde_json::json!([
+			{"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "code", "arguments": "{}"},
+			{"type": "function_call", "id": "fc_2", "call_id": "call_2", "name": "code", "arguments": "{}"},
+		]);
+		let exchange_response = serde_json::json!({"tool_calls": [{"id": "call_1", "meta": meta}, {"id": "call_2"}]});
+		store_tool_call_meta(&mut stored_output, &exchange_response);
+		let mut messages = Vec::new();
+		h.engine.reconstruct_output(&stored_output, &mut messages);
+		assert_eq!(
+			messages[0].tool_calls,
+			Some(serde_json::json!([
+				{"id": "call_1", "name": "code", "arguments": {}, "meta": meta},
+				{"id": "call_2", "name": "code", "arguments": {}},
+			]))
 		);
 	}
 
