@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.19.2] - 2026-12-22
+
+### 🔄 Other Changes
+
+1 maintenance, dependency, and tooling update not listed individually.
+
 ## [0.19.1] - 2026-12-20
 
 Tool call metadata is now preserved when completion chains are rebuilt, so chained requests keep their tool call details intact.
