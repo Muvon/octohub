@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.20.0] - 2026-12-22
+
+BYOK models can now be routed using owner keys.
+
+### ✨ New Features & Enhancements
+
+- **byok**: route BYOK models with owner keys `81bafe06`
+
 ## [0.19.2] - 2026-12-22
 
 ### 🔄 Other Changes
