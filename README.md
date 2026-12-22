@@ -156,7 +156,8 @@ Owner BYOK for configured chat aliases is available through the
 Set `OCTOHUB_CREDENTIALS_KEY` to base64 of 32 random bytes before storing owner
 provider keys. Credentials are encrypted in all three database backends;
 requests with matching owner credentials use only those lanes and report
-`usage.byok: true`. See the [startup rules](doc/03-configuration.md#owner-credential-encryption).
+`usage.byok: true`. `[byok.models]` adds models and lanes that only owners' own
+keys may use. See the [startup rules](doc/03-configuration.md#owner-credential-encryption).
 
 Full reference: [doc/03 — Configuration](doc/03-configuration.md).
 

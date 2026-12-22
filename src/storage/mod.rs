@@ -72,6 +72,16 @@ impl ApiKey {
 			Some(list) => list.iter().any(|m| m == model),
 		}
 	}
+
+	/// Whether an `allowed_models` entry `provider:*` covers this
+	/// `provider:model` name. Such an entry permits the model on the owner's own
+	/// provider key only, never on the platform's.
+	pub fn is_own_key_model_allowed(&self, model: &str) -> bool {
+		let (Some(list), Some((provider, _))) = (&self.allowed_models, model.split_once(':')) else {
+			return false;
+		};
+		list.iter().any(|m| m.strip_suffix(":*") == Some(provider))
+	}
 }
 
 /// Stored completion record from the database

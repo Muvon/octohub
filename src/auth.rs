@@ -46,6 +46,9 @@ const CREDENTIAL_TAG_BYTES: usize = 16;
 // Local writes invalidate at once; the TTL bounds staleness if another octohub instance writes the same DB.
 const CREDENTIAL_CACHE_TTL: Duration = Duration::from_secs(60);
 
+/// Every octolib provider that needs nothing but a pasted key. The rest need more
+/// than a key (amazon, cloudflare, google-vertex) or have none to paste (chatgpt,
+/// cli, local, octohub).
 pub const BYOK_PROVIDERS: &[(&str, &str)] = &[
 	("openai", "OpenAI"),
 	("anthropic", "Anthropic"),
@@ -58,6 +61,22 @@ pub const BYOK_PROVIDERS: &[(&str, &str)] = &[
 	("moonshot", "Moonshot AI"),
 	("alibaba", "Alibaba Cloud"),
 	("cerebras", "Cerebras"),
+	("groq", "Groq"),
+	("xai", "xAI"),
+	("minimax", "MiniMax"),
+	("xiaomi", "Xiaomi MiMo"),
+	("meta", "Meta"),
+	("byteplus", "BytePlus"),
+	("fireworks", "Fireworks AI"),
+	("nvidia", "NVIDIA"),
+	("featherless", "Featherless AI"),
+	("hetzner", "Hetzner"),
+	("isoquant", "IsoQuant"),
+	("tinker", "Tinker"),
+	("reflection", "Reflection AI"),
+	("webwright", "Webwright"),
+	("opencode-zen", "OpenCode Zen"),
+	("opencode-go", "OpenCode Go"),
 ];
 
 pub fn byok_provider_label(provider: &str) -> Option<&'static str> {

@@ -152,12 +152,15 @@ impl Modalities {
 			.is_ok_and(|p| (!self.images || p.supports_vision(model)) && (!self.videos || p.supports_video(model)))
 	}
 
-	/// Whether at least one lane of a `[models]` alias can serve this — the
-	/// request then routes to it, exactly as an explicit model would.
+	/// Whether at least one lane of an alias can serve this — the request then
+	/// routes to it, exactly as an explicit model would.
 	pub(crate) fn served_by_alias(self, config: &Config, alias: &str) -> bool {
-		config
-			.ordered_model_candidates(alias)
-			.is_ok_and(|lanes| lanes.iter().any(|(provider, model)| self.served_by(provider, model)))
+		let lanes = if config.is_byok_only(alias) {
+			config.byok_model_candidates(alias)
+		} else {
+			config.ordered_model_candidates(alias)
+		};
+		lanes.is_ok_and(|lanes| lanes.iter().any(|(provider, model)| self.served_by(provider, model)))
 	}
 
 	/// What of this NO lane of `alias` can read — the attachments that must be
@@ -490,7 +493,7 @@ impl ProxyEngine {
 		// The as-sent model must be allowed — for `auto` that means the key was
 		// explicitly granted "auto". The RESOLVED alias is checked again below,
 		// so `auto` can never smuggle in a model the key's roster bans.
-		ensure_model_allowed(api_key, &req.model)?;
+		let mut own_key_only = admit_model(api_key, &req.model)?;
 
 		// Owner budget slot — held for the WHOLE request (queue + upstream +
 		// storage), completions and embeddings drain the same budget.
@@ -593,6 +596,13 @@ impl ProxyEngine {
 		// do not move the pick — one old screenshot must not downgrade a whole
 		// conversation — they are omitted for a model that cannot read them,
 		// exactly what octomind does itself for a known text-only model.
+		let owner_credentials = match api_key.owner.clone() {
+			Some(owner) => {
+				let credentials = self.credentials.clone();
+				tokio::task::spawn_blocking(move || credentials.load(&owner)).await??
+			}
+			None => Arc::default(),
+		};
 		let turn_start = current_turn_start(&messages);
 		let routed_model = if config.is_auto(&req.model) {
 			let owner_map = match api_key.owner.clone() {
@@ -604,7 +614,14 @@ impl ProxyEngine {
 			};
 			let turn = Modalities::of(&messages[turn_start..]);
 			let resolved = super::auto::resolve(purpose.as_deref(), owner_map.as_ref(), &config.auto, |m| {
-				config.models.contains_key(m) && turn.served_by_alias(&config, m)
+				// An entry this key may not use is skipped like a stale one.
+				let own_key_covers = || {
+					admit_model(api_key, m).is_ok()
+						&& config
+							.byok_model_candidates(m)
+							.is_ok_and(|lanes| !byok_candidates(lanes, &owner_credentials).is_empty())
+				};
+				(config.models.contains_key(m) || own_key_covers()) && turn.served_by_alias(&config, m)
 			})
 			.with_context(|| {
 				format!(
@@ -613,7 +630,7 @@ impl ProxyEngine {
 					turn.describe()
 				)
 			})?;
-			ensure_model_allowed(api_key, &resolved)?;
+			own_key_only = admit_model(api_key, &resolved)?;
 			let earlier = Modalities::of(&messages[..turn_start]);
 			let omitted = earlier.unread_by_alias(&config, &resolved);
 			omit_attachments(&mut messages[..turn_start], omitted);
@@ -640,19 +657,15 @@ impl ProxyEngine {
 		//    With `failover_on_error` — or on an `ordered` alias, whose list
 		//    names its fallbacks — a provider-side failure moves to the next
 		//    candidate instead of surfacing to the client.
-		let owner_credentials = match api_key.owner.clone() {
-			Some(owner) => {
-				let credentials = self.credentials.clone();
-				tokio::task::spawn_blocking(move || credentials.load(&owner)).await??
-			}
-			None => Arc::default(),
-		};
-		let byok_candidates = if !owner_credentials.is_empty() {
-			byok_candidates(config.ordered_model_candidates(&routed_model)?, &owner_credentials)
-		} else {
-			Vec::new()
-		};
+		let byok_candidates = byok_candidates(config.byok_model_candidates(&routed_model)?, &owner_credentials);
 		let byok = !byok_candidates.is_empty();
+		if !byok && (own_key_only || config.is_byok_only(&routed_model)) {
+			return Err(anyhow!(
+				"{}: model '{}' is available only with your own key for a provider that serves it",
+				MODEL_FORBIDDEN_MARKER,
+				routed_model
+			));
+		}
 		let strategy = config.lane_strategy(&routed_model);
 		let mut candidates = if byok {
 			byok_candidates
@@ -2009,6 +2022,16 @@ pub(crate) fn ensure_model_allowed(api_key: &ApiKey, model: &str) -> Result<()> 
 	))
 }
 
+/// Admit a completion model, saying whether only the owner's own provider key may
+/// serve it: a `provider:*` entry never opens a platform lane.
+fn admit_model(api_key: &ApiKey, model: &str) -> Result<bool> {
+	if !api_key.is_model_allowed(model) && api_key.is_own_key_model_allowed(model) {
+		return Ok(true);
+	}
+	ensure_model_allowed(api_key, model)?;
+	Ok(false)
+}
+
 // Implement Serialize for Input so we can store it
 impl serde::Serialize for Input {
 	fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
@@ -2126,6 +2149,7 @@ mod tests {
 			media: Default::default(),
 			media_providers: HashMap::new(),
 			routing: Default::default(),
+			byok: Default::default(),
 		}
 	}
 
@@ -2886,6 +2910,10 @@ mod byok_tests {
 		}
 	}
 
+	/// Held by the tests that point Z.ai, Ollama and the local provider at their own
+	/// upstream: the environment is shared by every test in the process.
+	static OWNER_LANES_ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 	struct EnvGuard(Vec<(&'static str, Option<std::ffi::OsString>)>);
 	impl EnvGuard {
 		fn set(values: &[(&'static str, String)]) -> Self {
@@ -3190,8 +3218,149 @@ mod byok_tests {
 		);
 	}
 
+	#[test]
+	fn every_byok_provider_is_an_octolib_provider() {
+		for (id, _) in crate::auth::BYOK_PROVIDERS {
+			assert!(
+				ProviderFactory::create_provider(id).is_ok(),
+				"{id} is unknown to octolib"
+			);
+		}
+	}
+
+	#[tokio::test]
+	async fn byok_only_models_run_on_the_owner_key_and_never_on_the_platform() {
+		let _lanes = OWNER_LANES_ENV.lock().await;
+		let (address, upstream, server) = mock_upstream().await;
+		let _env = EnvGuard::set(&[
+			("ZAI_API_URL", format!("http://{address}/zai")),
+			("OLLAMA_API_URL", format!("http://{address}/ollama")),
+			("LOCAL_API_URL", format!("http://{address}/platform")),
+			("ZAI_API_KEY", "platform-zai".into()),
+			("OLLAMA_API_KEY", "platform-ollama".into()),
+		]);
+		let config: Config = toml::from_str(
+			r#"
+            [server]
+            api_key = "master"
+            [models]
+            face = ["local:glm-5"]
+            [auto]
+            default = "face"
+            [byok.models]
+            face = ["zai:glm-5"]
+            retired = ["zai:glm-4.7", "ollama:glm-4.7"]
+        "#,
+		)
+		.unwrap();
+		let storage = Arc::new(SqliteStorage::new(":memory:").unwrap());
+		let allowed: Vec<String> = ["face", "retired", "auto", "zai:*", "ollama:*"]
+			.map(String::from)
+			.into();
+		let key = storage
+			.create_api_key("account key", Some(&allowed), Some("account"), None, None)
+			.unwrap();
+		let encryption_key = base64::engine::general_purpose::STANDARD.encode([1; 32]);
+		let credentials = Arc::new(Credentials::new(storage.clone(), Some(&encryption_key)).unwrap());
+		let limiter = Arc::new(RwLock::new(Arc::new(ProviderLimiter::from_config(&config))));
+		let config = Arc::new(RwLock::new(Arc::new(config)));
+		let engine = ProxyEngine::new(storage.clone(), config.clone(), limiter, 1, credentials.clone());
+		let paths = || {
+			std::mem::take(&mut upstream.lock().unwrap().requests)
+				.into_iter()
+				.map(|(path, _)| path)
+				.collect::<Vec<_>>()
+		};
+		let store = |provider: &str| {
+			credentials
+				.update(
+					"account",
+					credentials
+						.put("account", provider, &format!("owner-private-{provider}-key"))
+						.unwrap(),
+				)
+				.unwrap();
+		};
+		storage
+			.set_owner_auto_map("account", Some(&[("main".into(), "retired".into())].into()))
+			.unwrap();
+
+		// No key stored: the platform has keys for both providers and must not use them.
+		for model in ["retired", "zai:glm-4.7", "ollama:glm-4.7"] {
+			let error = engine
+				.process(request(model, None), &key, None, None)
+				.await
+				.err()
+				.unwrap();
+			assert!(error.to_string().contains(MODEL_FORBIDDEN_MARKER), "{model}: {error}");
+		}
+		assert!(paths().is_empty());
+		engine
+			.process(request("auto", None), &key, Some("main".into()), None)
+			.await
+			.unwrap();
+		assert_eq!(paths(), ["/platform"], "auto skips a pick the owner has no key for");
+
+		store("zai");
+		for model in ["face", "retired", "zai:glm-4.7", "zai:not-listed-anywhere"] {
+			let (response, _) = engine.process(request(model, None), &key, None, None).await.unwrap();
+			assert_eq!(response.usage.byok, Some(true), "{model}");
+			assert_eq!(paths(), ["/zai"], "{model}");
+		}
+		let (response, _) = engine
+			.process(request("auto", None), &key, Some("main".into()), None)
+			.await
+			.unwrap();
+		assert_eq!(response.usage.byok, Some(true));
+		assert_eq!(paths(), ["/zai"]);
+		// A key for one provider opens nothing at another.
+		assert!(engine
+			.process(request("ollama:glm-4.7", None), &key, None, None)
+			.await
+			.is_err());
+		assert!(engine
+			.process(request("anthropic:claude-opus-5", None), &key, None, None)
+			.await
+			.is_err());
+		assert!(paths().is_empty());
+
+		// Two keys: the owner's order decides, and a refused key moves to the next.
+		store("ollama");
+		upstream.lock().unwrap().statuses.insert("/zai".into(), 401);
+		engine
+			.process(request("retired", None), &key, None, None)
+			.await
+			.unwrap();
+		assert_eq!(paths(), ["/zai", "/ollama"]);
+
+		let narrow = storage
+			.create_api_key("narrow", Some(&["face".to_string()]), Some("account"), None, None)
+			.unwrap();
+		for model in ["retired", "zai:glm-4.7"] {
+			assert!(engine.process(request(model, None), &narrow, None, None).await.is_err());
+		}
+		assert!(paths().is_empty(), "a stored key does not widen a key's model list");
+
+		upstream.lock().unwrap().statuses.clear();
+		let narrow_auto = storage
+			.create_api_key(
+				"narrow auto",
+				Some(&["auto".to_string(), "face".to_string()]),
+				Some("account"),
+				None,
+				None,
+			)
+			.unwrap();
+		engine
+			.process(request("auto", None), &narrow_auto, Some("main".into()), None)
+			.await
+			.expect("auto skips a pick this key may not use");
+		server.abort();
+	}
+
 	#[tokio::test]
 	async fn routing_dispatches_owner_keys_fails_over_and_persists_byok() {
+		let _lanes = OWNER_LANES_ENV.lock().await;
 		let (address, upstream, server) = mock_upstream().await;
 		let _env = EnvGuard::set(&[
 			("ZAI_API_URL", format!("http://{address}/zai")),

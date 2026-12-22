@@ -54,6 +54,7 @@ The default file ships in the repo root as [`octohub.toml`](../../octohub.toml).
 | `[models]` | table | `{}` | Short model name → list of `provider:model` strings |
 | `[embedding_models]` | table | `{}` | Same, for embedding calls |
 | `[evaluation_models]` | table | `{}` | Same, for `POST /v1/evaluations` (`typesafe`, `cloudflare`) |
+| `[byok]` | table | `extend_models=true` | Lanes for owners' own provider keys (`[byok.models]`) |
 | `[providers.<name>]` | table | none | Per-provider tuning: `concurrency` + rate windows |
 
 ## `[server]`
@@ -172,6 +173,38 @@ others only when its rate windows are exhausted.
 If a request's `model` field is *already* in `provider:model` form (it
 contains a colon), the config map is bypassed and that exact upstream is
 used. See `Config::model_candidates` in `src/config.rs`.
+
+### Lanes for users' own keys: `[byok]`
+
+An owner can store their own provider keys (see
+[the credential admin API](./06-api-admin.md#owner-provider-credentials-byok)).
+`[byok]` says which lanes those keys may take:
+
+```toml
+[models]
+"grok-4.7" = ["openrouter:x-ai/grok-4.7"]
+
+[byok]
+extend_models = true   # default
+
+[byok.models]
+"grok-4.7"      = ["xai:grok-4.7"]
+"claude-opus-5" = ["anthropic:claude-opus-5", "openrouter:anthropic/claude-opus-5"]
+```
+
+- `extend_models = true`: an owner's key takes the `[models]` lanes and the
+  `[byok.models]` ones. `false`: only the `[byok.models]` ones.
+- The platform's keys never take a `[byok.models]` lane. An alias listed only
+  there (`claude-opus-5` above) answers **403** unless the owner stored a key
+  for one of its providers.
+- To stop paying for a model without taking it from owners who bring a key,
+  move its line from `[models]` to `[byok.models]`.
+- A model listed nowhere needs no entry: `anthropic:claude-opus-5` goes to that
+  provider under that exact name.
+
+Without a `[byok]` table, owners' keys use the `[models]` lanes. The file fails to
+load when an entry is empty or malformed, names a provider that takes no owner
+key, or reuses an embedding, media or evaluation alias.
 
 ### Examples
 

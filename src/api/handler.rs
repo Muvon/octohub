@@ -1301,26 +1301,40 @@ pub async fn handle_models<B>(
 			Err(response) => return *response,
 		}
 	};
-	let mut ids: Vec<_> = config
+	// An alias in both tables is listed once.
+	let ids: std::collections::BTreeSet<_> = config
 		.models
 		.keys()
+		.chain(config.byok.models.keys())
 		.filter(|id| api_key.as_ref().is_none_or(|key| key.is_model_allowed(id)))
 		.collect();
-	ids.sort();
 
 	let mut data = Vec::with_capacity(ids.len());
 	for id in ids {
-		let candidates = match config.model_candidates(id) {
+		let byok_only = config.is_byok_only(id);
+		let candidates = if byok_only {
+			config.byok_model_candidates(id)
+		} else {
+			config.model_candidates(id)
+		};
+		let candidates = match candidates {
 			Ok(candidates) => candidates,
 			Err(error) => {
 				tracing::error!(model = id, error = %error, "model discovery failed");
 				return error_response(StatusCode::INTERNAL_SERVER_ERROR, "Invalid model configuration");
 			}
 		};
-		let supported_parameters = if candidates
+		let mut enforced = candidates
 			.iter()
-			.any(|(provider, model)| enforces_response_schema(provider, model))
-		{
+			.map(|(provider, model)| enforces_response_schema(provider, model));
+		// Which lane serves a BYOK-only alias depends on the key its owner stored,
+		// so schemas are promised only when every lane keeps them.
+		let structured_outputs = if byok_only {
+			enforced.all(|lane| lane)
+		} else {
+			enforced.any(|lane| lane)
+		};
+		let supported_parameters = if structured_outputs {
 			vec!["structured_outputs"]
 		} else {
 			vec![]
@@ -1775,6 +1789,40 @@ mod tests {
 		assert_eq!(body["data"].as_array().unwrap().len(), 2);
 		assert_eq!(body["data"][0]["id"], "glm");
 		assert_eq!(body["data"][1]["id"], "qwen");
+	}
+
+	#[tokio::test]
+	async fn models_list_includes_byok_only_aliases() {
+		let (engine, config) = models_engine();
+		let mut with_byok = (*engine.config()).clone();
+		with_byok.byok.models = [
+			("strict", vec!["openai:gpt-5"]),
+			("mixed", vec!["openai:gpt-5", "zai:glm-5"]),
+			("qwen", vec!["zai:glm-5"]),
+		]
+		.into_iter()
+		.map(|(alias, lanes)| (alias.to_string(), lanes.into_iter().map(String::from).collect()))
+		.collect();
+		*config.write().unwrap() = Arc::new(with_byok);
+		let response = handle_models(
+			models_request(Some("Bearer master-secret")),
+			engine.clone(),
+			engine.storage.clone(),
+		)
+		.await;
+		let body = response_json(response).await;
+		let listed: Vec<_> = body["data"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.map(|model| {
+				(
+					model["id"].as_str().unwrap(),
+					model["supported_parameters"].as_array().unwrap().len(),
+				)
+			})
+			.collect();
+		assert_eq!(listed, [("glm", 0), ("mixed", 0), ("qwen", 1), ("strict", 1)]);
 	}
 
 	#[tokio::test]

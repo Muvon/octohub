@@ -54,6 +54,10 @@ Request:
   - `null` or absent → **unrestricted** (every model allowed).
   - `[]` → **lockout** (every model request returns 403).
   - `["a", "b"]` → only those exact `model` strings allowed.
+  - `"anthropic:*"` in the list → any `anthropic:<model>` on `/v1/completions`
+    and `/v1/chat/completions`, on the owner's
+    [stored key](#owner-provider-credentials-byok) only. Without that key the
+    request returns 403; it never runs on the platform's key.
 
 Response (`201 Created`):
 
@@ -379,7 +383,10 @@ failure. Deletion repacks positions to `0..n-1`. A call finishing after replacem
 or deletion cannot update the replacement or recreate the deleted credential.
 
 Supported provider IDs: `openai`, `anthropic`, `google-studio`, `openrouter`,
-`ollama`, `together`, `deepseek`, `zai`, `moonshot`, `alibaba`, `cerebras`.
+`ollama`, `together`, `deepseek`, `zai`, `moonshot`, `alibaba`, `cerebras`,
+`groq`, `xai`, `minimax`, `xiaomi`, `meta`, `byteplus`, `fireworks`, `nvidia`,
+`featherless`, `hetzner`, `isoquant`, `tinker`, `reflection`, `webwright`,
+`opencode-zen`, `opencode-go`: every provider that needs only a pasted key.
 Unsupported provider PUT paths return **400** with `error.type = "unsupported_provider"`.
 An empty/whitespace-only key, malformed JSON, or an order that is not an exact
 permutation of the current provider set returns **400** with
@@ -395,8 +402,14 @@ requested-model and resolved-alias allowlists still apply. A direct
 filter: a matching owner credential is used instead of the platform key.
 Embeddings, media, and evaluations continue using platform credentials.
 
+The lanes an owner's key may take come from
+[`[byok]`](./03-configuration.md#lanes-for-users-own-keys-byok). An `auto` map
+entry may name a `[byok.models]` alias or a `provider:model`; it is skipped while
+the owner has no key for it.
+
 When a resolved model has no lane covered by the owner's credentials, platform
-routing is unchanged. Otherwise, only covered lanes are used, sorted by credential
+routing is unchanged, except that a model only owners' keys may run (listed only
+in `[byok.models]`, or allowed by a `provider:*` entry) returns 403. Otherwise, only covered lanes are used, sorted by credential
 position; ties preserve TOML order. Random rotation, replay provider affinity,
 platform rate windows and platform provider cooldowns do not reorder or consume
 these owner-key requests. Owner and provider concurrency limits still apply.

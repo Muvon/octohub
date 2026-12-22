@@ -401,6 +401,7 @@ mod tests {
 			media: Default::default(),
 			media_providers: HashMap::new(),
 			routing: Default::default(),
+			byok: Default::default(),
 		};
 		ProviderLimiter::from_config(&config)
 	}

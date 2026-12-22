@@ -116,6 +116,17 @@ db_url = "sqlite://octohub.db"  # SQLite (default), MySQL, or PostgreSQL DSN
 # [providers.ollama]
 # concurrency = 4
 
+# ── Owners' own provider keys (BYOK) ─────────────────────────────────────────
+# Lanes that only a key stored by the owner may take, on top of [models]; with
+# extend_models = false, instead of [models]. An alias listed only here answers
+# 403 without such a key. Any provider:model works on the owner's key unlisted.
+#
+# [byok]
+# extend_models = true
+#
+# [byok.models]
+# "claude-opus-5" = ["anthropic:claude-opus-5", "openrouter:anthropic/claude-opus-5"]
+
 # ── Media ────────────────────────────────────────────────────────────────────
 # Media aliases map to lists of "provider:model" mirrors, rotating unless
 # [routing.models].<alias> = "ordered": first available lane, submit failover

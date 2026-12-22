@@ -179,6 +179,9 @@ pub struct Config {
 	/// Lane strategy per completion or media alias (rotate by default).
 	#[serde(default)]
 	pub routing: RoutingConfig,
+	/// Routes for calls paid by an owner's own provider key.
+	#[serde(default)]
+	pub byok: ByokConfig,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -319,6 +322,30 @@ pub struct RoutingConfig {
 	pub models: HashMap<String, LaneStrategy>,
 }
 
+/// `[byok]`: which completion lanes an owner's stored provider keys may take.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ByokConfig {
+	/// `true`: own keys take the `[models]` lanes and the ones below.
+	/// `false`: only the ones below.
+	#[serde(default = "default_true")]
+	pub extend_models: bool,
+	/// alias -> list of `provider:model` lanes, same shape as `[models]`. A
+	/// platform key never takes them, so an alias listed only here answers only
+	/// owners whose stored key covers one of its lanes.
+	#[serde(default)]
+	pub models: HashMap<String, Vec<String>>,
+}
+
+impl Default for ByokConfig {
+	fn default() -> Self {
+		Self {
+			extend_models: true,
+			models: HashMap::new(),
+		}
+	}
+}
+
 fn default_host() -> String {
 	"127.0.0.1".to_string()
 }
@@ -419,6 +446,7 @@ impl Config {
 			config.validate_media()?;
 			config.validate_evaluation()?;
 			config.validate_routing()?;
+			config.validate_byok()?;
 			// Override with environment variables if set
 			if let Ok(master_key) = env::var("OCTOHUB_MASTER_KEY") {
 				config.server.api_key = master_key;
@@ -591,6 +619,7 @@ impl Config {
 			media: MediaConfig::default(),
 			media_providers: HashMap::new(),
 			routing: RoutingConfig::default(),
+			byok: ByokConfig::default(),
 		};
 		apply_server_overrides(&mut config.server, |name| env::var(name).ok())?;
 		Self::apply_env_overrides(&mut config);
@@ -607,6 +636,31 @@ impl Config {
 
 	pub fn ordered_model_candidates(&self, model: &str) -> Result<Vec<(String, String)>> {
 		self.candidates_from_map(model, &self.models, "model", false)
+	}
+
+	/// Lanes an owner's own provider key may take for `model`, in config order.
+	/// Empty when the config lists none.
+	pub fn byok_model_candidates(&self, model: &str) -> Result<Vec<(String, String)>> {
+		if model.contains(':') {
+			return self.ordered_model_candidates(model);
+		}
+		let mut lanes = Vec::new();
+		if self.byok.extend_models && self.models.contains_key(model) {
+			lanes = self.ordered_model_candidates(model)?;
+		}
+		if self.byok.models.contains_key(model) {
+			for lane in self.candidates_from_map(model, &self.byok.models, "BYOK model", false)? {
+				if !lanes.contains(&lane) {
+					lanes.push(lane);
+				}
+			}
+		}
+		Ok(lanes)
+	}
+
+	/// True for an alias no platform key serves.
+	pub fn is_byok_only(&self, model: &str) -> bool {
+		self.byok.models.contains_key(model) && !self.models.contains_key(model)
 	}
 
 	/// Embedding counterpart of [`model_candidates`](Self::model_candidates).
@@ -664,6 +718,52 @@ impl Config {
 						entry,
 						provider,
 						supported.join(", ")
+					);
+				}
+			}
+		}
+		Ok(())
+	}
+
+	/// Same boot-time checks for `[byok.models]`. An alias may repeat one from
+	/// `[models]` (it adds lanes), but not one of another kind, and every lane must
+	/// name a provider whose key an owner can store.
+	fn validate_byok(&self) -> Result<()> {
+		for (alias, entries) in &self.byok.models {
+			if self.embedding_models.contains_key(alias)
+				|| self.media_models.contains_key(alias)
+				|| self.evaluation_models.contains_key(alias)
+				|| self.is_auto(alias)
+			{
+				anyhow::bail!(
+					"[byok.models].{} collides with [auto] or an alias already defined in [embedding_models], [media_models] or [evaluation_models]",
+					alias
+				);
+			}
+			if entries.is_empty() {
+				anyhow::bail!("[byok.models].{} has an empty provider list", alias);
+			}
+			for entry in entries {
+				let (provider, model) = entry.split_once(':').with_context(|| {
+					format!(
+						"[byok.models].{} entry '{}' is not in 'provider:model' format",
+						alias, entry
+					)
+				})?;
+				if model.trim().is_empty() {
+					anyhow::bail!("[byok.models].{} entry '{}' has an empty model", alias, entry);
+				}
+				if crate::auth::byok_provider_label(provider).is_none() {
+					anyhow::bail!(
+						"[byok.models].{} entry '{}' names provider '{}', which takes no owner key. Available: {}",
+						alias,
+						entry,
+						provider,
+						crate::auth::BYOK_PROVIDERS
+							.iter()
+							.map(|(id, _)| *id)
+							.collect::<Vec<_>>()
+							.join(", ")
 					);
 				}
 			}
@@ -1017,6 +1117,7 @@ mod tests {
 			media: Default::default(),
 			media_providers: HashMap::new(),
 			routing: RoutingConfig::default(),
+			byok: ByokConfig::default(),
 		};
 		assert!(config.provider_config("openai").is_some());
 		assert!(config.provider_config("OPENAI").is_some());
@@ -1040,6 +1141,7 @@ mod tests {
 			media: Default::default(),
 			media_providers: HashMap::new(),
 			routing: RoutingConfig::default(),
+			byok: ByokConfig::default(),
 		}
 	}
 
@@ -1118,6 +1220,7 @@ mod tests {
 			media: Default::default(),
 			media_providers: HashMap::new(),
 			routing: RoutingConfig::default(),
+			byok: ByokConfig::default(),
 		};
 
 		let mut candidates = config.model_candidates("fast").unwrap();
@@ -1136,6 +1239,77 @@ mod tests {
 		assert_eq!(direct, vec![("ollama".to_string(), "llama3.3:70b".to_string())]);
 
 		assert!(config.model_candidates("unknown").is_err());
+	}
+
+	fn byok_config(byok: &str) -> Config {
+		toml::from_str(&format!(
+			r#"
+            [server]
+            api_key = ""
+            [models]
+            live = ["openrouter:x-ai/grok-4.7"]
+            [embedding_models]
+            embed = ["voyage:voyage-4"]
+            {byok}
+            "#
+		))
+		.unwrap()
+	}
+
+	#[test]
+	fn byok_lanes_extend_or_replace_the_platform_lanes() {
+		let live = ("openrouter".to_string(), "x-ai/grok-4.7".to_string());
+		let extra = ("xai".to_string(), "grok-4.7".to_string());
+		let absent = byok_config("");
+		assert!(absent.validate_byok().is_ok());
+		assert_eq!(absent.byok_model_candidates("live").unwrap(), vec![live.clone()]);
+		assert!(!absent.is_byok_only("live"));
+
+		let lanes = r#"
+            [byok.models]
+            live = ["xai:grok-4.7", "openrouter:x-ai/grok-4.7"]
+            retired = ["anthropic:claude-opus-5"]
+        "#;
+		let extended = byok_config(lanes);
+		assert!(extended.validate_byok().is_ok());
+		assert_eq!(
+			extended.byok_model_candidates("live").unwrap(),
+			vec![live.clone(), extra.clone()]
+		);
+		assert_eq!(
+			extended.model_candidates("live").unwrap(),
+			vec![live.clone()],
+			"platform keys never take a BYOK lane"
+		);
+		assert!(extended.is_byok_only("retired"));
+		assert!(extended.model_candidates("retired").is_err());
+
+		let replaced = byok_config(&format!("[byok]\nextend_models = false\n{lanes}"));
+		assert_eq!(replaced.byok_model_candidates("live").unwrap(), vec![extra, live]);
+		let only_platform = byok_config("[byok]\nextend_models = false");
+		assert!(only_platform.byok_model_candidates("live").unwrap().is_empty());
+		assert_eq!(
+			only_platform.byok_model_candidates("ollama:gpt-oss:20b").unwrap(),
+			vec![("ollama".to_string(), "gpt-oss:20b".to_string())],
+			"a direct name needs no config entry"
+		);
+	}
+
+	#[test]
+	fn byok_validation_fails_loudly_on_broken_maps() {
+		for (entry, reason) in [
+			("retired = []", "empty provider list"),
+			(r#"retired = ["claude-opus-5"]"#, "provider:model"),
+			(r#"retired = ["anthropic:"]"#, "empty model"),
+			(r#"retired = ["cloudflare:@cf/model"]"#, "takes no owner key"),
+			(r#"embed = ["openai:gpt-5"]"#, "collides"),
+		] {
+			let error = byok_config(&format!("[byok.models]\n{entry}"))
+				.validate_byok()
+				.unwrap_err()
+				.to_string();
+			assert!(error.contains(reason), "{entry}: {error}");
+		}
 	}
 
 	#[test]
@@ -1202,6 +1376,7 @@ mod tests {
 			media: Default::default(),
 			media_providers: HashMap::new(),
 			routing: RoutingConfig::default(),
+			byok: ByokConfig::default(),
 		}
 	}
 
@@ -1255,6 +1430,7 @@ mod tests {
 				media: Default::default(),
 				media_providers: HashMap::new(),
 				routing: RoutingConfig::default(),
+				byok: ByokConfig::default(),
 			}
 		}
 
