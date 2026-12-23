@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.20.1] - 2026-12-23
+
+### 🔄 Other Changes
+
+1 maintenance, dependency, and tooling update not listed individually.
+
 ## [0.20.0] - 2026-12-22
 
 BYOK models can now be routed using owner keys.
