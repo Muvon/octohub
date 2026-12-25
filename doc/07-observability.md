@@ -1,78 +1,80 @@
 # 07 — Observability
 
-OctoHub ships two complementary observability surfaces: **structured
-logs** on stdout, and a **Prometheus** scrape endpoint on a separate
-port. They share a request-correlation model — every log line and every
-metric carries a request ID you can use to join them.
+OctoHub writes **structured logs** to stdout and serves **Prometheus** metrics
+on a separate port. Each request has an ID that appears in its log lines and in
+the `X-Request-Id` response header, so you can go from a client's error to the
+logs.
 
-Sources: [`src/logging.rs`](../../src/logging.rs),
-[`src/metrics.rs`](../../src/metrics.rs),
-[`src/main.rs`](../../src/main.rs),
-[`src/http_util.rs`](../../src/http_util.rs).
+Sources: [`src/logging.rs`](../src/logging.rs),
+[`src/metrics.rs`](../src/metrics.rs),
+[`src/main.rs`](../src/main.rs),
+[`src/http_util.rs`](../src/http_util.rs).
 
 ## Logging
 
-`logging::init` at `src/logging.rs:5` configures `tracing_subscriber`.
-It takes a `[logging]` config (see [03 — Configuration](./03-configuration.md#logging)).
+You set the level and format in `[logging]` (see
+[03 — Configuration](./03-configuration.md#logging)).
 
 ### Log level resolution
 
 Precedence (highest first):
 
-1. `[logging].level` if set
-2. `RUST_LOG` env var
-3. `"info"` (default)
+1. `OCTOHUB_LOG_LEVEL` env var
+2. `[logging].level` if set
+3. `RUST_LOG` env var
+4. `"info"` (default)
 
-The level string is fed to `EnvFilter::try_new` — standard
-`tracing_subscriber` syntax is supported (`"info,hyper=warn"`,
-`"octohub=debug"`, etc.).
+The level can also be a filter in `tracing_subscriber` syntax, such as
+`"info,hyper=warn"` or `"octohub=debug"`.
 
 ### Log format
 
-`[logging].format` (`src/config.rs:8`–`18`):
+`[logging].format`:
 
 | Value | Behavior |
 |---|---|
 | `"auto"` (default) | Pretty if stdout is a TTY, JSON otherwise. |
-| `"pretty"` | Compact, single-line, human-readable. ANSI escape codes only when stdout is a TTY (the `use_ansi` check at `src/logging.rs:18` is hardcoded — explicit `pretty` over a pipe still renders plain text). |
-| `"json"` | One JSON object per line. `with_current_span(true)` and `flatten_event(true)` — span fields are inlined into the event. |
+| `"pretty"` | Human-readable, one line per event. Colors only when stdout is a TTY; through a pipe you get plain text, even with `pretty` set. |
+| `"json"` | One JSON object per line. The request's fields are in its `span` object. |
 
-**The two env overrides** (in `src/config.rs:179`–`194`):
+**The two env overrides:**
 
 | Variable | Overrides | Allowed values |
 |---|---|---|
 | `OCTOHUB_LOG_FORMAT` | `[logging].format` | `auto`, `pretty`, `json` |
 | `OCTOHUB_LOG_LEVEL` | `[logging].level` | `trace`, `debug`, `info`, `warn`, `error` |
 
-`OCTOHUB_LOG_LEVEL` takes precedence over `RUST_LOG` regardless of
-which was set first.
-
 ### Sample pretty line (startup)
 
 ```
-2024-01-15T10:30:01.234Z INFO octohub starting version="0.1.0" bind="127.0.0.1:8080" db="sqlite" admin_auth=true providers="ollama:4,openai:32" models=1 embed_models=1 metrics=true
+2024-01-15T10:30:01.234Z INFO octohub starting version="<version>" bind=127.0.0.1:8080 db="sqlite" admin_auth=true providers=ollama:4,openai:32 models=1 embed_models=1 media_models=0 metrics=true provider_queue_timeout_secs=60 owner_queue_timeout_secs=30 upstream_timeout_secs=360 shutdown_timeout_secs=900
 ```
 
-This is the line emitted at `src/main.rs:100`–`110`. Fields:
+Fields:
 
 | Field | Source | Meaning |
 |---|---|---|
-| `version` | `env!("CARGO_PKG_VERSION")` | Build version |
-| `bind` | `[server].host:port` after CLI overrides | Where the API is listening |
-| `db` | `src/main.rs:90`–`98` | `sqlite`, `mysql`, or `postgres` |
-| `admin_auth` | `!api_key.is_empty()` | Whether the admin API is enabled |
-| `providers` | `build_provider_summary` at `src/main.rs:147` | `name:limit,…` for each configured provider; `none` if no `[providers]` section |
-| `models` | `config.models.len()` | Number of `[models]` entries |
-| `embed_models` | `config.embedding_models.len()` | Number of `[embedding_models]` entries |
-| `metrics` | `config.metrics.enabled` | Whether the metrics endpoint is started |
+| `version` | The build | OctoHub version |
+| `bind` | `[server].host:port` after env and CLI overrides | Where the API is listening |
+| `db` | `[server].db_url` | `sqlite`, `mysql`, or `postgres` |
+| `admin_auth` | `[server].api_key` | Whether a master key is set |
+| `providers` | `[providers]` | `name:limit,…` for each configured provider, `name:unlimited` without a `concurrency` limit; `none` if no `[providers]` section |
+| `models` | `[models]` | Number of entries |
+| `embed_models` | `[embedding_models]` | Number of entries |
+| `media_models` | `[media_models]` | Number of entries |
+| `metrics` | `[metrics].enabled` | Whether metrics are enabled |
+| `…_timeout_secs` | `[server]` | The timeouts in force |
 
-If metrics are enabled, a second startup line follows at `src/main.rs:112`:
+If metrics are enabled, a second startup line follows:
 
 ```
-INFO metrics endpoint listening bind="127.0.0.1:9090"
+INFO metrics endpoint listening bind=127.0.0.1:9090
 ```
 
-If the master key is empty, this warning fires at `src/main.rs:64`:
+OctoHub prints this line even if it could not open the port. In that case you
+also get `WARN metrics endpoint bind failed`.
+
+If the master key is empty, you get this warning:
 
 ```
 WARN Master API key is empty (server.api_key). Admin endpoints disabled.
@@ -81,27 +83,31 @@ WARN Master API key is empty (server.api_key). Admin endpoints disabled.
 ### Sample JSON line (request)
 
 ```json
-{"timestamp":"2024-01-15T10:30:01.234Z","level":"INFO","message":"request completed","req_id":"01HMQGSB3R","method":"POST","route":"/v1/completions","path":"/v1/completions","remote":"10.0.0.1","status":200,"dur_ms":1523,"api_key_id":1,"model":"minimax-m2.7","provider":"minimax","queued_ms":0,"tok_in":56,"tok_out":120}
+{"timestamp":"2024-01-15T10:30:01.234Z","level":"INFO","message":"request completed","target":"octohub","span":{"req_id":"01HMQGSB3R","method":"POST","route":"/v1/completions","path":"/v1/completions","remote":"10.0.0.1:52114","status":200,"dur_ms":1523,"api_key_id":1,"model":"minimax-m2.7","provider":"minimax","upstream_ms":1498,"store_ms":4,"tok_in":56,"tok_out":120,"name":"request"}}
 ```
 
 ### Request span fields
 
-Every request opens a tracing span in `src/main.rs:208`–`220`. Fields
-populated by handlers as the request progresses:
+Every request has a set of log fields (a tracing span, opened in `src/main.rs`).
+OctoHub fills them in as the request progresses; a field that doesn't apply is
+absent:
 
-| Field | Set at | Type | Notes |
+| Field | Set | Type | Notes |
 |---|---|---|---|
-| `req_id` | `src/main.rs:183` | string | HTTP `X-Request-Id` passthrough (1–64 chars, `[A-Za-z0-9._-]`) or fresh ULID; WebSocket completion messages always get a fresh ULID |
-| `method` | `src/main.rs:215` | string | `GET`, `POST`, … |
-| `route` | `src/main.rs:163` | string | Low-cardinality label: `/v1/completions`, `/v1/embeddings`, `/v1/admin/keys`, `/v1/admin/usage`, `/v1/admin/completions`, `/v1/admin/embeddings`, `/health`, or `other` |
-| `path` | `src/main.rs:216` | string | Full request path (high-cardinality) |
-| `remote` | `src/http_util.rs:9` | string | Peer address, or `Forwarded` / `X-Forwarded-For` if `trust_forwarded_for = true` |
+| `req_id` | at the start | string | HTTP `X-Request-Id` passthrough (1–64 chars, `[A-Za-z0-9._-]`) or fresh ULID; WebSocket completion messages always get a fresh ULID |
+| `method` | at the start | string | `GET`, `POST`, … |
+| `route` | at the start | string | One of a fixed set of names, so ids don't create new ones: `/v1/completions`, `/v1/chat/completions`, `/v1/embeddings`, `/v1/evaluations`, `/v1/images/generations`, `/v1/videos`, `/v1/audio/speech`, `/v1/audio/transcriptions`, `/v1/models`, `/v1/media/models`, `/v1/media/{id}`, `/v1/admin/owners/{owner}`, `/v1/admin/keys`, `/v1/admin/usage`, `/v1/admin/completions`, `/v1/admin/embeddings`, `/v1/admin/evaluations`, `/v1/admin/media`, `/health`, or `other` |
+| `path` | at the start | string | Full request path, ids included |
+| `remote` | at the start | string | Peer address, or `Forwarded` / `X-Forwarded-For` if `trust_forwarded_for = true` |
 | `status` | on response | u16 | HTTP status code |
 | `dur_ms` | on response | u64 | Total request duration in ms |
-| `api_key_id` | `src/api/handler.rs:62` | i64 | Set after client auth succeeds |
-| `model` | `src/api/handler.rs:86` | string | The `model` field from the request (before resolution) |
-| `provider` | on completion success | string | The resolved provider name |
-| `queued_ms` | on completion success | u64 | Time spent waiting for a provider permit (0 if no wait) |
+| `api_key_id` | after client auth succeeds | i64 | The client key's id |
+| `model` | after the body is parsed | string | The `model` field from the request; for `auto` in chat and completion calls, the alias it resolved to |
+| `provider` | when a provider is chosen | string | The provider of the latest attempt, also when the call failed |
+| `queued_ms` | before the provider call | u64 | Time spent waiting for a free provider slot; absent if there was no wait |
+| `chain_ms` | with `previous_completion_id` | u64 | Time spent loading the earlier turns |
+| `upstream_ms` | after the provider call | u64 | Time the provider call took |
+| `store_ms` | after the row is stored | u64 | Time the database write took |
 | `tok_in` | on completion success | u64 | Input tokens from the response usage |
 | `tok_out` | on completion success | u64 | Output tokens from the response usage |
 
@@ -110,74 +116,57 @@ side.
 
 ### `X-Request-Id`
 
-Every response carries an `X-Request-Id` header (`src/main.rs:198`).
-Behavior:
+Every response has an `X-Request-Id` header:
 
 - If the incoming request has a valid `X-Request-Id` (1–64 chars, only
-  `[A-Za-z0-9._-]`), it's echoed back unchanged. The validation is in
-  `extract_request_id` at `src/main.rs:183`.
-- Otherwise a fresh **ULID** is generated.
-- The value is what shows up as `req_id` in the logs and the metric
-  label set (when present).
+  `[A-Za-z0-9._-]`), you get it back unchanged.
+- Otherwise OctoHub generates a new **ULID**.
+- The logs show the same value as `req_id`.
 
-This is the join key. Take a 500 from a client, grab the `X-Request-Id`
-from the response, grep your logs.
+When a client reports a 500, take the `X-Request-Id` from the response and grep
+your logs for it.
 
 ### WebSocket completions
 
-The HTTP/1.1 `GET /v1/completions` upgrade is observed separately as a
-`GET` handshake, including its HTTP status (`101` on success, the existing
-HTTP error status on rejection). Its duration is the handshake duration,
-not the lifetime of the upgraded socket.
+The handshake is logged and counted as one `GET /v1/completions` request, with
+status `101` on success or the HTTP error status when it is rejected. Its duration
+covers the handshake only, not how long the socket stays open.
 
-Each completion request text message has a separate request span and is
-recorded as **`POST /v1/completions`**, using the existing request counter,
-duration histogram, and in-flight guard. Each message gets a fresh ULID
-`req_id`, also returned as `headers["x-request-id"]` in its final JSON
-envelope; it does not reuse the handshake's ID. A valid client-supplied
-`X-Request-Id` applies only to the HTTP handshake. The envelope's `status`
-is the request's success or error status, not the upgrade's `101`.
+Each completion message is logged and counted as its own **`POST
+/v1/completions`** request, in the same request counter, duration histogram, and
+in-flight gauge. Each message gets a new ULID as `req_id`, which the client also
+finds in `headers["x-request-id"]` of the reply. An `X-Request-Id` sent by the
+client applies only to the handshake. The `status` in the reply is the result of
+the request, not the handshake's `101`.
 
-`main::route` passes its computed `effective_remote` string to
-`websocket::handle_upgrade`; the session carries it into each message's
-`remote` span field. Messages therefore retain the handshake's effective
-remote address and the existing trusted-forwarding policy, rather than
-recomputing it from message JSON. Their spans also carry
-`transport = "websocket"`.
+The log lines of a message have the `remote` address from the handshake, with the
+same `trust_forwarded_for` rule, and an extra field `transport = "websocket"`.
 
-Messages use the shared completion engine, completion metrics, and error
-helpers, preserving provider/queue/token measurements where available
-and the existing optional `metrics.per_key` labels. Existing errors,
-including `error.type = "modality_not_supported"`, are unchanged, and
-rate-window `429` replies preserve the handler's `Retry-After` as the
-lowercase string header `retry-after` in the envelope. Native Ping/Pong
-and socket lifetime are not completion requests; a buffered WebSocket
-reply does not represent token streaming.
+Completion metrics, the optional `metrics.per_key` label, and errors are the same
+as for `POST`. Ping/Pong frames and open sockets are not counted as requests.
 
 ### `X-Forwarded-For` and `Forwarded` (RFC 7239)
 
-The `remote` field comes from `effective_remote` at
-`src/http_util.rs:9`:
+Where the `remote` field comes from depends on `trust_forwarded_for`:
 
 - `trust_forwarded_for = false` (default) — always the peer address
 - `trust_forwarded_for = true` — try `Forwarded` first (parse
   `for=…`), fall back to `X-Forwarded-For` (first comma-separated entry,
   must parse as `IpAddr`)
 
-**Only enable this behind a trusted reverse proxy.** With it on, clients
-can spoof their `remote` value in your logs.
+**Only enable this behind a reverse proxy that you control and that overwrites
+these headers.** Otherwise clients can put any address they like into your logs.
 
 ## Metrics
 
 Prometheus-format metrics on a separate HTTP endpoint, configurable via
 `[metrics]` (see [03 — Configuration](./03-configuration.md#metrics)).
-Source: [`src/metrics.rs`](../../src/metrics.rs).
+Source: [`src/metrics.rs`](../src/metrics.rs).
 
 ### Endpoint
 
 `GET /metrics` on the bind address in `[metrics].bind` (default
-`127.0.0.1:9090`). Path is hardcoded at `src/metrics.rs:136` — anything
-else returns 404 from the same listener. Content-Type:
+`127.0.0.1:9090`). Any other path returns 404. Content-Type:
 `text/plain; version=0.0.4`.
 
 ### Configuration
@@ -186,19 +175,18 @@ else returns 404 from the same listener. Content-Type:
 [metrics]
 enabled = true             # default true
 bind = "127.0.0.1:9090"    # default
-per_key = false            # default false; add api_key_id label
+per_key = false            # default false; add api_key_id label to the counters of model calls
 ```
 
-Env overrides: `OCTOHUB_METRICS_ENABLED` (`true`/`false`/`1`/`0`) and
-`OCTOHUB_METRICS_BIND`.
+Env overrides: `OCTOHUB_METRICS_ENABLED` (`true` or `1` turns metrics on, any
+other value turns them off) and `OCTOHUB_METRICS_BIND`.
 
-When `enabled = false`, `metrics::init` returns `None` and the listener
-is never spawned (`src/main.rs:76`–`81`).
+With `enabled = false`, OctoHub does not open the metrics port.
 
 ### Exposed metrics
 
-All names use the `octohub_` prefix. Bucket boundaries for histograms
-are defined at `src/metrics.rs:17`–`20`.
+All names start with `octohub_`. The histogram buckets are defined at the top of
+`src/metrics.rs`. The media metrics are [listed separately](#media-metrics).
 
 | Name | Type | Labels | Description |
 |---|---|---|---|
@@ -212,29 +200,33 @@ are defined at `src/metrics.rs:17`–`20`.
 | `octohub_embeddings_total`            | counter   | `model`, `provider`, `status`, `api_key_id`\* | Embedding requests |
 | `octohub_embedding_duration_seconds`  | histogram | `model`, `provider` | Upstream call duration |
 | `octohub_embedding_tokens_total`      | counter   | `model`, `provider`, `direction` (`in`) | Input tokens |
-| `octohub_provider_queue_wait_seconds` | histogram | `provider` | Time waiting for a concurrency permit |
-| `octohub_provider_permits_available`  | gauge     | `provider` | Free concurrency permits |
+| `octohub_evaluations_total`           | counter   | `model`, `provider`, `status`, `api_key_id`\* | Evaluation requests |
+| `octohub_evaluation_duration_seconds` | histogram | `model`, `provider` | Upstream call duration |
+| `octohub_evaluation_tokens_total`     | counter   | `model`, `provider`, `direction` (`in`/`out`) | Token counts |
+| `octohub_provider_queue_wait_seconds` | histogram | `provider` | Time waiting for a free provider slot |
+| `octohub_provider_permits_available`  | gauge     | `provider` | Free provider slots (`concurrency` minus running requests) |
 | `octohub_provider_in_flight`          | gauge     | `provider` | Active requests at the provider |
+| `octohub_provider_rate_limited_total` | counter   | `provider` | Times OctoHub skipped a provider because its rate window was used up |
+| `octohub_provider_failovers_total`    | counter   | `provider` | Requests moved to another provider; the label names the one that failed |
 
 \* `api_key_id` label is **only present when `[metrics].per_key = true`**.
 When false, the metric has 3 labels (`model`, `provider`, `status`).
 
-**Status label values** on completions/embeddings:
-- `"ok"` — upstream call succeeded
-- `"error"` — upstream failed or rejected (the `provider` label becomes
-  `"unknown"` in this case — `src/api/handler.rs:126`)
+**Status label values** on completions/embeddings/evaluations:
+- `"ok"` — the call succeeded. For completions, `model` is the provider's name for
+  the model; for embeddings and evaluations, the name the client sent
+- `"error"` — the request failed, at the provider or in OctoHub (for example, a
+  model the key may not use). `provider` is `"unknown"`, `model` is the name the
+  client sent, and the duration is recorded as 0
 
 ### Provider gauges — how they work
 
-`octohub_provider_permits_available` and `octohub_provider_in_flight`
-are populated by a **5-second poll loop** in `provider_gauge_loop` at
-`src/metrics.rs:164`. The loop snapshots `ProviderLimiter::snapshot()`
-and writes to the gauges. Side effect: when a provider is at zero
-utilization, the gauge values lag by up to 5 seconds.
+OctoHub updates `octohub_provider_permits_available` and
+`octohub_provider_in_flight` **every 5 seconds**, so they can be up to 5 seconds
+old.
 
-Providers **not configured** in `[providers.<name>]` are absent from
-this gauge entirely. There's no entry for "unlimited" — the loop
-silently skips them (`src/metrics.rs:168`).
+A provider without a `concurrency` limit in `[providers.<name>]` does not appear
+in these two metrics at all.
 
 ### Prometheus scrape config
 
@@ -277,21 +269,23 @@ Output tokens/sec by model:
 sum(rate(octohub_completion_tokens_total{direction="out"}[5m])) by (model)
 ```
 
-Completion error rate by model (a key is the failure rate):
+Completion error rate over all models (failed requests have
+`provider="unknown"` and the name the client sent, so a split by model or provider
+does not match up with the successful ones):
 
 ```promql
-sum(rate(octohub_completions_total{status="error"}[5m])) by (model, provider)
+sum(rate(octohub_completions_total{status="error"}[5m]))
   /
-sum(rate(octohub_completions_total[5m])) by (model, provider)
+sum(rate(octohub_completions_total[5m]))
 ```
 
 ## Log/metric correlation
 
-The `req_id` in a log line corresponds to nothing in metrics today —
-metrics don't carry it as a label (that would explode cardinality).
-Use the `X-Request-Id` response header as the join key from a client
-error into logs, and use route/model/status from logs and metrics as
-the join key between them.
+Metrics don't have the `req_id`, because a label per request would create a new
+time series each time. To go from a client error to the logs, use the
+`X-Request-Id` response header. To go from a metric to the logs, filter the logs
+by the same route and status. The model can differ: for successful completions the
+metric has the provider's name for it, the log has the name the client sent.
 
 
 ---
@@ -305,36 +299,39 @@ octohub_media_cost_microusd_total{task,model,provider,source}
 octohub_media_cost_unknown_total{task,model,provider}
 ```
 
-`task` is `image`, `video`, `speech` or `transcription`. `status` is one of:
+With `[metrics].per_key = true`, `octohub_media_requests_total` also has the
+`api_key_id` label. `task` is `image`, `video`, `speech` or `transcription`.
+`status` is one of:
 
 | `status` | Meaning |
 |---|---|
 | `ok` | the job succeeded |
 | `failed`, `expired`, `cancelled` | the job ended that way |
 | `accepted` | 202 — the job is still running |
-| `rejected` | refused for the request's own shape or content (bad parameters, a route the model does not serve, a content-policy refusal), by OctoHub or the provider |
-| `error` | the provider failed, an upstream 4xx included |
+| `rejected` | refused because of the request itself, by OctoHub or the provider: bad parameters, a route the model does not serve, a content-policy refusal, a model the key may not use, or a used-up rate or owner limit |
+| `error` | the provider failed, an upstream 4xx included, or no provider slot came free in time |
 
-An async job is counted twice: `accepted` by its submit, then its outcome by
-the poll that finishes it (once — later reads replay the stored record). Its
-`octohub_media_duration_seconds` is then the job's own run time.
+A job that runs in the background is counted twice: `accepted` when it is
+submitted, then its outcome when a client's poll finishes it. Reading a finished
+job again does not count. The outcome's `octohub_media_duration_seconds` is the
+job's own run time. A job that OctoHub's background check finishes, because no
+client polled it, stays counted as `accepted` only.
 
-Per-model health on `GET /v1/admin/status` takes only verdicts on the model:
-`ok` counts as a success; `failed`, `expired`, `cancelled` and `error` as
+Per-model health on `GET /v1/admin/status` uses only results that say something
+about the model: `ok` counts as a success; `failed`, `expired`, `cancelled` and `error` as
 failures. `accepted` and `rejected` say nothing about the model and are left
 out, so a model whose every job fails reads `down` instead of flapping back to
 `up` on each accepted submit.
 
 `source` on the cost counter is `provider` (the upstream reported a dollar
-amount) or `estimate` (computed from octolib's reference rates); requests
-nothing could price are counted in `octohub_media_cost_unknown_total` instead,
-never as $0.
+amount) or `estimate` (computed from octolib's reference rates). Every call
+without a cost counts in `octohub_media_cost_unknown_total` instead, never as $0.
+That includes calls that have no known price, failed calls, and jobs that are
+still running.
 
-Spend is counted in millionths of a USD — divide by 1e6 for dollars. It is a
-counter rather than a gauge so Prometheus detects the reset on restart;
-`metrics` counters are `u64`, which is why the unit is a sub-unit rather than
-plain USD. The database remains the ledger: `GET /v1/admin/usage` is the
-authoritative spend figure.
+Spend is counted in millionths of a USD, so divide by 1e6 for dollars. The counter
+starts from zero when OctoHub restarts. For billing, use `GET /v1/admin/usage`,
+which reads the database.
 
-The `/v1/media/{id}` route label is collapsed so per-record ids cannot explode
-metric cardinality.
+All media records share the route label `/v1/media/{id}`, so their ids don't
+create new time series.

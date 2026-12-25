@@ -1,9 +1,10 @@
 # SPEC — Multimodal (media) support in OctoHub
 
-Status: **implemented**, on a local `octolib` path dependency
-(`octolib = { path = "../octolib" }` in `Cargo.toml`) pending a published
-release. Both halves are written: the octolib pricing module described in §7.1,
-and the OctoHub layer described everywhere else. See §11 for the file map.
+Status: **implemented**, both the pricing module in octolib (§7.1) and the OctoHub
+side described everywhere else, on the published `octolib` crate. This is the
+original design; for how the media endpoints work today, read
+[11 — Media](./11-media.md). One decision has changed since: a background task now
+checks the jobs nobody polls (§4.3). See §11 for the file map.
 
 OctoHub today proxies two octolib surfaces: `llm` (`/v1/completions`,
 `/v1/chat/completions`) and `embedding` (`/v1/embeddings`). octolib 0.36 ships a

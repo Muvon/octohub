@@ -2,10 +2,11 @@
 
 ## Requirements
 
-- **Rust** 1.75 or newer (the project uses `edition = "2021"` and `hyper` 1
-  / `clap` 4; see [`Cargo.toml`](../../Cargo.toml))
-- A C toolchain (only required for the SQLite backend's bundled feature
-  — see [Disabling bundled SQLite](#disabling-bundled-sqlite))
+- **Rust** 1.95 or newer (the locked dependencies need it; see
+  [`Cargo.toml`](../Cargo.toml))
+- A C toolchain and `make`, for the bundled SQLite and the jemalloc allocator
+  (to link your own SQLite, see [Disabling bundled SQLite](#disabling-bundled-sqlite))
+- On Linux: `pkg-config` and the OpenSSL headers, for the MySQL driver
 - ~50 MB of disk for the release build
 
 ## Build from source
@@ -16,7 +17,7 @@ cd octohub
 cargo build --release
 ```
 
-The binary lands at `target/release/octohub`.
+You get the binary at `target/release/octohub`.
 
 For development:
 
@@ -28,13 +29,13 @@ cargo clippy --all-targets -- -D warnings   # lint (the project uses -D warnings
 cargo fmt --all -- --check                 # format check
 ```
 
-The `cargo clippy -- -D warnings` line is enforced in the project's
-release pipeline — see `INSTRUCTIONS.md` at the repo root for the
-contributor rules.
+CI fails on any clippy warning or unformatted code. The contributor rules are
+in [`AGENTS.md`](../AGENTS.md).
 
 ## First run
 
-The server needs a config file. The minimum useful config is:
+Without a config file OctoHub starts on defaults and environment variables and
+has no model aliases. The minimum useful config is:
 
 ```toml
 # octohub.toml
@@ -51,18 +52,19 @@ db_url = "sqlite://octohub.db"   # SQLite, MySQL, or PostgreSQL DSN
 Start the server:
 
 ```bash
-./target/release/octohub
-# or
-./target/release/octohub -c /path/to/octohub.toml
-# or
-./target/release/octohub --bind 0.0.0.0:8080   # overrides [server] host/port
+export MINIMAX_API_KEY="your-minimax-key"      # provider keys come from the environment
+./target/release/octohub -c octohub.toml
+# or, to override [server] host/port
+./target/release/octohub -c octohub.toml --bind 0.0.0.0:8080
 ```
 
-You should see a structured startup line in JSON or pretty format
-(depending on whether stdout is a TTY):
+OctoHub reads a config file only when you pass it with `-c`.
+
+You should see a startup line: readable text in a terminal, JSON when the
+output goes to a file or a pipe:
 
 ```json
-{"timestamp":"...","level":"INFO","message":"octohub starting","version":"0.1.0","bind":"127.0.0.1:8080","db":"sqlite","admin_auth":true,"providers":"none","models":1,"embed_models":0,"metrics":true}
+{"timestamp":"...","level":"INFO","message":"octohub starting","version":"<version>","bind":"127.0.0.1:8080","db":"sqlite","admin_auth":true,"providers":"none","models":1,"embed_models":0,"media_models":0,"metrics":true,...}
 ```
 
 (See [07 — Observability](./07-observability.md) for the full list of
@@ -77,23 +79,21 @@ curl http://127.0.0.1:8080/health
 
 ## CLI flags
 
-OctoHub uses `clap` derive. The binary accepts:
+The binary accepts:
 
 | Flag | Effect |
 |---|---|
-| `-c`, `--config <PATH>` | Path to a TOML config file. If omitted, defaults + env vars only. |
-| `--bind <HOST:PORT>` | Override `[server].host` and `[server].port` from the config. |
+| `-c`, `--config <PATH>` | Path to a TOML config file. If omitted, OctoHub uses only defaults and environment variables, even if `octohub.toml` is in the current directory. |
+| `--bind <HOST:PORT>` | Override `[server].host` and `[server].port` from the config and `OCTOHUB_HOST` / `OCTOHUB_PORT`. |
 
-The `--bind` flag is parsed by `Args::parse()` in `src/main.rs:33`.
-Invalid input fails fast with a clear error.
+If the value is not `HOST:PORT`, OctoHub prints an error and does not start.
 
 ## Database setup
 
-The schema is created automatically the first time the binary connects.
-**No manual migration step is needed** — see
-[`src/storage/sqlite.rs:27`](../../src/storage/sqlite.rs) for the
-`CREATE TABLE IF NOT EXISTS` statements. The three supported backends
-are documented in [03 — Configuration](./03-configuration.md#database).
+OctoHub creates its tables the first time it connects. **You don't run any
+migration yourself**; the `CREATE TABLE IF NOT EXISTS` statements are in
+[`src/storage/sqlite.rs`](../src/storage/sqlite.rs). To choose between SQLite,
+MySQL, and PostgreSQL, see [03 — Configuration](./03-configuration.md#database).
 
 For MySQL or PostgreSQL, make sure the database exists and the user has
 `CREATE TABLE` and `ALTER TABLE` privileges. SQLite needs no setup
@@ -101,12 +101,12 @@ beyond a writable directory.
 
 ## Disabling bundled SQLite
 
-The default `Cargo.toml` pulls in SQLite with the `bundled` feature so
-the binary is self-contained. If your host already has a SQLite library
-you want to link against, edit the `rusqlite` line in `Cargo.toml`:
+By default the build compiles SQLite into the binary, so the host doesn't need
+it installed. To link against the SQLite library on your host instead, remove
+`bundled` from the `rusqlite` line in `Cargo.toml`:
 
 ```toml
-rusqlite = { version = "0.35" }   # drop the `bundled` feature
+rusqlite = { version = "<version>", features = ["fallible_uint"] }   # `bundled` removed
 ```
 
 ## Verifying the install
@@ -139,7 +139,6 @@ git pull
 cargo build --release
 ```
 
-The database schema is migrated in place on connect
-(see the `ensure_column` calls in `src/storage/sqlite.rs:77` for
-examples of additive migration logic). If you're upgrading from a very
-old version, back up the DB first.
+Restart the server. When it connects, it adds any missing tables and columns
+itself (the `ensure_column` calls in `src/storage/sqlite.rs`). If you're
+upgrading from a very old version, back up the DB first.

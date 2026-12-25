@@ -1,18 +1,17 @@
 # 09 — Providers
 
-OctoHub delegates the actual LLM call to **[octolib](https://crates.io/crates/octolib)**
-(referenced in `Cargo.toml` as the `octolib` dependency, default
-features disabled). octolib ships a `ProviderFactory` that knows how to
-parse a `provider:model` string, construct the right client, and
-dispatch the request.
+OctoHub makes the provider calls through a library,
+**[octolib](https://crates.io/crates/octolib)**. octolib decides which provider
+names exist and which environment variables hold their API keys.
 
-This doc lists the providers the upstream library exposes today. **It
-does not enumerate them exhaustively** — the source of truth is
-octolib's `ProviderFactory::parse_model`. If you build octolib from a
-newer revision, you may see additional providers not listed here.
-
-Source: octolib `ProviderFactory::parse_model` (consumed via
-`src/proxy/engine.rs`; called for every model resolution).
+Chat models can use these provider names: `alibaba`, `amazon`, `anthropic`,
+`byteplus`, `cerebras`, `chatgpt`, `cloudflare`, `deepseek`, `featherless`,
+`fireworks`, `google-studio`, `google-vertex`, `groq`, `hetzner`, `inception`,
+`isoquant`, `local`, `meta`, `minimax`, `moonshot` (or `kimi`), `nvidia`,
+`octohub`, `ollama`, `openai`, `opencode-go`, `opencode-zen`, `openrouter`,
+`reflection`, `tinker`, `together`, `webwright`, `xai`, `xiaomi`, `zai`. A newer
+octolib may have more; the source of truth is `ProviderFactory` in its code. This
+page has notes on the most used ones.
 
 ## The `provider:model` syntax
 
@@ -25,71 +24,76 @@ anthropic:claude-sonnet-4-5
 ollama:llama3.3:70b-instruct-q5_K_M
 minimax:minimax-m2.7
 voyage:voyage-4
-deepseek:deepseek-reasoner
+deepseek:deepseek-v4-pro
 ```
 
 The provider prefix is the **lowercase** short name that octolib
 recognizes. It must contain a literal colon. If the `model` field on an
 incoming request has no colon, OctoHub looks it up in the `[models]`
-(or `[embedding_models]`) table in `octohub.toml` and picks a random
-entry — see [03 — Configuration](./03-configuration.md#models-and-embedding_models).
+(or `[embedding_models]`) table in `octohub.toml` and picks one of the
+providers listed there — see [03 — Configuration](./03-configuration.md#models-and-embedding_models).
 
 ## Naming in the config and metrics
 
-The provider string is used verbatim as the `provider` label in
-metrics, the `provider` field in stored completions, and the
-`provider` value in logs. The case you write it in **is** the case that
-shows up — `ollama:llama3.3` produces a metric label `provider="ollama"`.
+The provider name shows up as the `provider` label in metrics, the `provider`
+field in stored rows, and the `provider` value in logs: `ollama:llama3.3` gives
+you `provider="ollama"`. For completions, metrics and stored rows use octolib's
+own name for the provider, so `kimi:…` appears there as `moonshot`.
 
-The `[providers.<name>]` config keys (used to set per-provider
-concurrency) are matched **case-insensitively** at runtime
-(`src/proxy/limiter.rs:50`). So `[providers.ollama]` matches both
-`ollama` and `Ollama` from the metric side.
+Upper and lower case don't matter in the `[providers.<name>]` config keys:
+`[providers.ollama]` also applies to `Ollama:…`. Use the name exactly as in your
+model strings, though; limits under `[providers.moonshot]` don't apply to
+`kimi:…`.
 
 ## Common providers
 
-The following are the providers most likely to be in active use. For
-each, the practical notes you need:
+What to know about each of the most used providers:
 
 ### `openai`
 
 OpenAI's hosted models: GPT-5 family, GPT-4o, o1 / o3 reasoning models,
 embeddings (`text-embedding-3-*`), etc.
 
-- API key typically from `OPENAI_API_KEY` env var, read by octolib's
-  OpenAI provider implementation.
-- **Reasoning models** (o1, o3) accept `reasoning_effort` (low/medium/
-  high/xhigh/max) — the value is proxied through unchanged by OctoHub
-  (`src/api/types.rs:34`–`38`).
+- API key: `OPENAI_API_KEY` env var.
+- **Reasoning models** accept `reasoning_effort` (low/medium/high/xhigh/max).
+  If a model doesn't support the level you ask for, it gets one that it does
+  support, which can be lower or higher. OctoHub ignores values it doesn't know.
 
 ### `anthropic`
 
 Anthropic's Claude models: claude-sonnet-4-5, claude-opus-4-1, etc.
 
-- API key from `ANTHROPIC_API_KEY` env var, read by octolib.
-- Anthropic requires a `max_tokens` parameter; if the request omits
-  `max_output_tokens`, octolib's Anthropic provider supplies a default.
-- Reasoning effort is **not** an Anthropic concept — sending
-  `reasoning_effort` is silently ignored by Anthropic.
+- API key: `ANTHROPIC_API_KEY` env var.
+- Anthropic requires a `max_tokens` parameter; if your request has no
+  `max_output_tokens`, octolib sends the model's maximum, or 4096 for models that
+  are not in its table, such as `claude-opus-4-1`. Set it yourself if you need
+  longer answers from those.
+- `reasoning_effort` turns on extended thinking for the models that support it;
+  the other models ignore it.
 
-### `google` / `gemini`
+### `google-studio` / `google-vertex`
 
-Google AI Studio / Gemini API.
+Google's Gemini models. `google-studio` is the Gemini API from Google AI Studio,
+with the key in `GOOGLE_STUDIO_API_KEY`. `google-vertex` is Google Cloud Vertex
+AI, with a service account file in `GOOGLE_APPLICATION_CREDENTIALS`.
 
 ### `ollama`
 
-Self-hosted models running on an Ollama server.
+Open-weight models on Ollama.
 
+- By default this calls **Ollama Cloud** (`https://ollama.com`) with the key in
+  `OLLAMA_API_KEY`. For your own Ollama server, set `OLLAMA_API_URL`, for example
+  `http://localhost:11434/v1/chat/completions`, or use the `local` provider,
+  which calls that address by default.
 - The `model` portion can include colons (e.g.
   `ollama:llama3.3:70b-instruct-q5_K_M`) — these are **part of the
   model identifier**, not a `provider:model` separator. OctoHub splits
   on the **first** colon only, when separating the provider from the
   model.
-- **Concurrency limit is critical** here. Local GPU is the bottleneck;
-  without `[providers.ollama].concurrency`, you'll happily issue 100
-  parallel requests and saturate the box. Set
-  `concurrency = <gpu_parallel>` (often 1–8) and the surplus queues
-  in-process — see [03 — Configuration](./03-configuration.md#providersname).
+- **Set a concurrency limit** for your own server. Its GPU handles only a few
+  requests at a time; without `[providers.ollama].concurrency`, OctoHub passes on
+  100 parallel requests just as they come. Set `concurrency = <gpu_parallel>`
+  (often 1–8), and OctoHub makes the rest wait — see [03 — Configuration](./03-configuration.md#providersname).
 
 ### `voyage`
 
@@ -100,7 +104,7 @@ Voyage AI embedding models (`voyage-3.5`, `voyage-4`, …).
 
 ### `deepseek`
 
-DeepSeek's hosted models, including `deepseek-reasoner`.
+DeepSeek's hosted models, such as `deepseek-v4-pro`.
 
 - Reasoning models: DeepSeek requires that prior chain-of-thought be
   replayed on every turn. Use `previous_completion_id` — see
@@ -109,31 +113,30 @@ DeepSeek's hosted models, including `deepseek-reasoner`.
 
 ### `minimax`
 
-Provider used in the repo's example config (`octohub.toml`). This is a
-placeholder/example provider in the upstream demo; replace with your own
-provider name in production.
+MiniMax's hosted models, with the key in `MINIMAX_API_KEY`. The repo's sample
+`octohub.toml` uses it as its example; if you don't use MiniMax, replace that
+alias with your own.
 
-### `modal` / `vllm` / self-hosted
+### `local` / self-hosted (Modal, vLLM)
 
-Modal-hosted vLLM instances, or any custom HTTP endpoint. octolib has
-adapters for these. Configuration (model name, base URL, auth) is
-provided through octolib's provider-specific config layer, not through
-OctoHub's `octohub.toml`.
+Any server with an OpenAI-compatible API, such as vLLM on Modal. Set its address
+in `LOCAL_API_URL` and, if it needs one, its key in `LOCAL_API_KEY`. Without
+`LOCAL_API_URL`, `local` calls Ollama on `localhost:11434`. You set these in the
+environment, not in `octohub.toml`.
 
-For Modal deployments, a common pattern is one vLLM instance per model,
-all fronted by a single OctoHub.
+`LOCAL_API_URL` holds one address. If you run one vLLM instance per model, put a
+router in front of them.
 
 ### `openrouter` / `groq` / `together` / `fireworks`
 
-Hosted aggregators or alternative inference providers, exposed as
-distinct provider names by octolib. Each has its own auth env var and
-rate limit characteristics.
+Hosted aggregators and inference providers. Each has its own API key variable
+(`OPENROUTER_API_KEY`, `GROQ_API_KEY`, `TOGETHER_API_KEY`, `FIREWORKS_API_KEY`)
+and its own rate limits.
 
 ## Per-provider tuning
 
-The `[providers.<name>]` table in `octohub.toml` exposes `concurrency`
-plus four rate windows. All keys optional; unset or `0` = unlimited.
-Source: `ProviderConfig` in `src/config.rs`.
+The `[providers.<name>]` table in `octohub.toml` has `concurrency` and four rate
+windows. All keys optional; unset or `0` = unlimited.
 
 ```toml
 [providers.ollama]
@@ -149,38 +152,35 @@ tokens_per_minute = 30000  # provider TPM (actual input+output tokens)
 
 What it does:
 
-- The proxy builds a `tokio::sync::Semaphore` with `concurrency` permits
-  for each provider that has the section (`src/proxy/limiter.rs:32`).
-- Before each upstream call, the proxy **awaits** a permit
-  (`src/proxy/limiter.rs:49`).
-- When the limit is hit, the HTTP request **hangs** (the client
-  connection blocks) until a permit frees up. This is intentional —
-  the alternative is 429s, and clients with no retry policy then fail.
+- The provider gets at most `concurrency` requests at once from this OctoHub
+  process.
+- When the limit is reached, further requests **wait** with the client connection
+  open until a slot is free. This is intentional: with a 429 instead, clients
+  that don't retry would fail. After `provider_queue_timeout_secs` (60 by
+  default) a waiting request fails with 503.
 - The `octohub_provider_queue_wait_seconds` histogram records how long
   each request waited. The `octohub_provider_permits_available` and
   `octohub_provider_in_flight` gauges (5s poll) show saturation.
 
 What it does **not** do:
 
-- It does not rate-limit per API key. A single client can still
-  consume all `concurrency` permits.
+- It does not limit single API keys. One client can still take every slot, unless
+  you give its key an `owner` with an `owner_concurrency` limit.
 - It is per-process, not cluster-wide. If you run multiple OctoHub
   instances, you get `concurrency × instances` total — see
   [08 — Deployment](./08-deployment.md#multiple-instances).
-- It does not retry on upstream failure by itself. A provider returning
-  5xx releases its permit and the client gets the 5xx — unless
-  `[server].failover_on_error` is enabled and the model alias has
-  another candidate (see below).
+- It does not send a failed request to another provider. That happens only with
+  `[server].failover_on_error` or an [ordered alias](#ordered-aliases-routing),
+  when the alias has another provider (see below).
 
 ### Rate windows (`requests_per_minute`, `tokens_per_minute`, …)
 
-The four window knobs track provider RPM/TPM/RPD/TPD quotas so the
-proxy stops sending before the provider starts 429ing
-(`ProviderRateTracker` in `src/proxy/limiter.rs`):
+Set these four to your provider's RPM/TPM/RPD/TPD quotas, and OctoHub stops
+sending before the provider starts to answer with 429:
 
-- Requests are counted at dispatch; tokens from the provider-reported
-  usage after each response (completions and embeddings drain the same
-  windows).
+- A request counts when it is sent, its tokens after the response, as the
+  provider reports them. Completions, embeddings, and evaluations share the same
+  windows; media calls count as requests.
 - A provider with an exhausted window is **skipped** during model
   resolution when the alias lists other candidates. When every
   candidate is exhausted, the client gets `429` with a `Retry-After`
@@ -192,9 +192,9 @@ proxy stops sending before the provider starts 429ing
 - The `octohub_provider_rate_limited_total{provider}` counter tracks
   every skip/rejection.
 
-Grounded baselines for Moonshot/Kimi, Z.ai, MiniMax, OpenAI, and
-Anthropic — with links to each provider's rate-limit docs — ship
-commented-out in [`octohub.toml`](../../octohub.toml). Two provider
+[`octohub.toml`](../octohub.toml) has commented-out starting values for
+Moonshot/Kimi, Z.ai, MiniMax, OpenAI, and Anthropic, with links to each
+provider's rate-limit docs. Two provider
 quirks worth knowing: Moonshot meters TPM as
 `input + max_completion_tokens` (pre-charged, so leave extra headroom),
 and Anthropic splits input/output limits (ITPM/OTPM) — set
@@ -205,19 +205,18 @@ and Anthropic splits input/output limits (ITPM/OTPM) — set
 - `failover_on_error = true` — when an upstream call fails with a
   **provider-side** error (upstream timeout, connect failure, 401/403 key
   or billing rejection, 404 model gone, 429, 5xx), the request is re-sent
-  to the next admitted candidate instead of surfacing the error. An
-  embedded 400 (context overflow, bad request) never fails over — every
+  to the alias's next available provider, and the client doesn't see the
+  error. A 400 (context overflow, bad request) never fails over, because every
   provider would reject it the same way. Each
   failover re-sends the full request and is counted in
-  `octohub_provider_failovers_total{provider}` (labeled with the
-  provider that FAILED).
+  `octohub_provider_failovers_total{provider}` (the label names the
+  provider that failed).
 - `provider_error_cooldown_secs = N` — after **3 consecutive**
-  provider-side failures, the provider is deprioritized for `N`
-  seconds: sorted behind healthy candidates at resolution, used only
-  when nothing healthy can admit. It is never hard-blocked, so a
-  single-provider model keeps dispatching, and the first request after
-  the cooldown lapses is the recovery probe. Any success resets the
-  streak. State is in-memory (survives SIGHUP, reset on restart).
+  provider-side failures, the provider is the last choice for `N` seconds:
+  OctoHub uses it only when no healthy provider of the alias can take the
+  request. It is never blocked
+  completely, so a model with a single provider keeps working. After the cooldown
+  the provider takes requests again as usual, and any success resets the count. State is in-memory (survives SIGHUP, reset on restart).
 
 The two are independent: cooldown works without failover (it shapes
 *future* routing) and failover works without cooldown (it saves the
@@ -225,19 +224,18 @@ The two are independent: cooldown works without failover (it shapes
 
 ## Picking providers for a model alias
 
-The `[models]` table is just a `HashMap<String, Vec<String>>`
-(`src/config.rs:66`). Each value is a list of `provider:model` strings.
-At request time, OctoHub starts from a random entry and takes the first
-whose provider rate windows admit the request (see
+Each alias in `[models]` has a list of `provider:model` strings ("lanes").
+For each request, OctoHub starts at a random lane and takes the first
+whose provider still has room in its rate windows (see
 [rate windows](#rate-windows-requests_per_minute-tokens_per_minute-)).
 One exception to the random start: a request continuing a chain
 (`previous_completion_id`) prefers the provider that served the
 previous turn, so provider-side prompt caches survive multi-turn
-sessions — it only moves to another candidate when that provider's
-rate windows are exhausted. Providers on an error cooldown (see
-[failover and cooldown](#failover-and-cooldown-server-knobs-both-off-by-default))
-are sorted behind healthy candidates. There's no other stickiness and
-no round-robin state.
+sessions. It moves to another lane when that provider's rate windows are
+used up, when the provider is on an error cooldown (see
+[failover and cooldown](#failover-and-cooldown-server-knobs-both-off-by-default)),
+or when the call fails and failover is on. Apart from that, requests don't stick
+to a provider, and OctoHub doesn't go through the list in turns.
 
 ```toml
 [models]
@@ -247,15 +245,14 @@ no round-robin state.
 # Cheap model: load-balanced across two providers
 "fast" = ["openai:gpt-5-nano", "groq:llama-3.1-8b-instant"]
 
-# Tiered "best": same model, fallback providers
+# Two different models under one name
 "best" = ["anthropic:claude-opus-4-1", "openai:gpt-5"]
 ```
 
-By default, if the chosen provider errors, the client gets the error —
-OctoHub does not retry the next entry. Enable
-`[server].failover_on_error` to re-route provider-side failures to the
-remaining candidates, and `provider_error_cooldown_secs` to
-deprioritize repeatedly-failing providers — see
+By default, if the chosen provider fails, the client gets the error;
+OctoHub does not try the next lane. Enable `[server].failover_on_error` to send
+the request to the remaining lanes, and `provider_error_cooldown_secs` to use a
+provider that keeps failing only as a last resort — see
 [failover and cooldown](#failover-and-cooldown-server-knobs-both-off-by-default).
 
 ### Ordered aliases (`[routing]`)
@@ -276,46 +273,45 @@ default = "rotate"                 # completion aliases not listed below (the de
 For an `ordered` alias:
 
 - A **new** conversation takes the first lane, in list order, that can serve
-  it now. Lanes with every `concurrency` permit in use, an exhausted rate
+  it now. Lanes with every `concurrency` slot in use, an exhausted rate
   window, or an error cooldown move behind the rest. When every lane is busy
   the first one still takes the request, and it queues there.
 - A **continuing** conversation (`previous_completion_id`) stays on the
   provider that served its last turn, busy or not, because the prompt cache
-  lives there. It moves only when that provider's rate windows are exhausted
-  or the call fails.
+  lives there. It moves only when that provider's rate windows are exhausted,
+  the provider is on an error cooldown, or the call fails.
 - A **provider-side** failure (the same set `failover_on_error` reacts to:
   timeout, connect, 401/403, 404, 429, 5xx) re-sends the request to the next
   lane even when `failover_on_error` is off. The conversation then continues
   on that lane. A 400 never fails over.
 
 Every `[routing.models]` key must name a `[models]` or `[media_models]` alias;
-an unknown key or strategy fails the config at load. Ordered media aliases use
-the same lane priority and submit failover, then poll only the accepted lane;
-media aliases without an override keep rotating regardless of `[routing].default`.
+with an unknown key or strategy the config fails to load. An ordered media alias
+works the same way when it submits a job; once a provider has accepted the job,
+OctoHub polls only that provider. `[routing].default` does not apply to media
+aliases: one without its own entry keeps rotating.
 
 ## Adding a new provider
 
-OctoHub itself is provider-agnostic. To add a new provider, you add it
-to **octolib** (the `ProviderFactory::parse_model` function), bump the
-octolib version in `Cargo.toml`, and rebuild. OctoHub picks it up
-automatically.
+Providers live in **octolib**, not in OctoHub. Add yours there (in
+`ProviderFactory::create_provider`), bump the octolib version in `Cargo.toml`,
+and rebuild. OctoHub needs no other change.
 
 Configuration that the new provider needs (API keys, base URLs, etc.)
-comes from the environment the octolib provider implementation reads —
-not from `octohub.toml`. OctoHub's config is intentionally minimal: it
-only owns things that are global to the proxy (auth, logging, metrics,
-model aliasing, per-provider concurrency).
+comes from the environment, not from `octohub.toml`. The config file covers only
+OctoHub's own settings, such as auth, logging, metrics, model aliases, and
+per-provider limits.
 
 ## Quick reference
 
 | Provider | Typical use | Watch out for |
 |---|---|---|
 | `openai`         | Hosted GPT, embeddings, reasoning | Rate limits — set `[providers.openai].concurrency` |
-| `anthropic`      | Hosted Claude                  | `max_tokens` required; reasoning models don't accept `reasoning_effort` |
-| `ollama`         | Self-hosted open weights       | **Always** set `[providers.ollama].concurrency` |
+| `anthropic`      | Hosted Claude                  | `reasoning_effort` works only on models with extended thinking |
+| `ollama`         | Open weights, cloud or self-hosted | Set `OLLAMA_API_URL` for your own server, and **always** give that server a `[providers.ollama].concurrency` limit |
 | `voyage`         | Hosted embeddings              | Embeddings only — register under `[embedding_models]` |
 | `deepseek`       | Reasoning / CoT                | **Use `previous_completion_id`** to preserve thinking across turns |
-| `minimax`        | Example in default config      | Placeholder; replace for production |
-| `modal`/`vllm`   | Self-hosted on Modal/your HW   | Configure base URL / auth in octolib env, not `octohub.toml` |
+| `minimax`        | Hosted MiniMax; the example in the sample config | Replace the alias if you don't use MiniMax |
+| `local`          | Self-hosted on Modal/your HW   | Set `LOCAL_API_URL` and `LOCAL_API_KEY` in the environment, not in `octohub.toml` |
 | `openrouter`     | Multi-model aggregator         | Check octolib for the exact provider string |
 | `groq`           | Fast Llama inference           | Watch the rate limits |

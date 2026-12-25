@@ -1,22 +1,26 @@
 # 05 — Client API
 
-This is the public client-facing surface. Every endpoint here requires a
-**client** API key from the `api_keys` table — see
-[04 — Authentication](./04-authentication.md) for how to obtain one.
+These are the endpoints your applications call. Every one except `GET /health`
+needs a **client** API key; [04 — Authentication](./04-authentication.md) shows
+how to create one.
 
-Sources: [`src/api/handler.rs`](../../src/api/handler.rs),
-[`src/api/types.rs`](../../src/api/types.rs),
-[`src/proxy/engine.rs`](../../src/proxy/engine.rs).
+Sources: [`src/api/handler.rs`](../src/api/handler.rs),
+[`src/api/types.rs`](../src/api/types.rs),
+[`src/proxy/engine.rs`](../src/proxy/engine.rs).
 
 ## Endpoints
 
 | Method | Path | Style | Handler | Auth |
 |---|---|---|---|---|
-| `POST` | `/v1/completions` | OctoHub Responses API | `handle_create_completion` at `src/api/handler.rs:44` | client key |
-| `GET` | `/v1/completions` | HTTP/1.1 WebSocket upgrade; sequential buffered completions | `handle_upgrade` in `src/api/websocket.rs` | client key |
-| `POST` | `/v1/chat/completions` | Classic OpenAI Chat Completions | `handle_chat_completion` at `src/api/handler.rs:284` | client key |
-| `POST` | `/v1/embeddings` | OpenAI-compatible | `handle_create_embedding` at `src/api/handler.rs:146` | client key |
-| `GET`  | `/health` | — | `handle_health` at `src/api/handler.rs:141` | none |
+| `POST` | `/v1/completions` | OctoHub Responses API | `handle_create_completion` in `src/api/handler.rs` | client key |
+| `GET` | `/v1/completions` | WebSocket over HTTP/1.1; one complete reply per request | `handle_upgrade` in `src/api/websocket.rs` | client key |
+| `POST` | `/v1/chat/completions` | Classic OpenAI Chat Completions | `handle_chat_completion` in `src/api/handler.rs` | client key |
+| `POST` | `/v1/embeddings` | OpenAI-compatible | `handle_create_embedding` in `src/api/handler.rs` | client key |
+| `POST` | `/v1/evaluations` | Typed questions about one text or JSON value | `handle_create_evaluation` in `src/api/handler.rs` | client key |
+| `GET`  | `/health` | — | `handle_health` in `src/api/handler.rs` | none |
+
+The image, video, speech and transcription endpoints are in
+[11 — Media](./11-media.md).
 
 ## Which completion endpoint to use
 
@@ -24,46 +28,45 @@ Sources: [`src/api/handler.rs`](../../src/api/handler.rs),
 Supports multi-turn chains via `previous_completion_id`, reasoning-block
 replay for thinking models, and a richer output structure (`output[]` array
 with typed items). Choose this when building against OctoHub directly.
-`POST` remains unchanged. Machine clients can also use an authenticated
-HTTP/1.1 `GET` WebSocket upgrade on the same path for sequential requests;
-see [WebSocket transport](#get-v1completions--websocket).
+Server-side clients can also open a WebSocket on the same path and send requests
+one after another; see [WebSocket](#get-v1completions--websocket).
 
-**`/v1/chat/completions`** — Classic OpenAI Chat Completions. A drop-in
-replacement for `api.openai.com/v1/chat/completions`. Use this when pointing
-an existing OpenAI-compatible client (Python `openai` SDK, LangChain,
-LiteLLM, any third-party tool) at OctoHub — no code changes on the client
-side, just swap the `base_url`.
+**`/v1/chat/completions`** — Classic OpenAI Chat Completions. Use this when
+pointing an existing OpenAI-compatible client (Python `openai` SDK, LangChain,
+LiteLLM, any third-party tool) at OctoHub: change the `base_url` and the API
+key, and keep the rest of your code. OctoHub ignores `response_format`,
+`reasoning_effort`, `tool_choice`, `temperature` and `top_p` here; for
+structured output or reasoning effort, use `/v1/completions`.
 
-Both endpoints share the **same engine, same storage, same auth, same
-metrics**. The completion `id` returned is the same DB row either way. The
-only difference is the wire format going in and coming out.
+Both endpoints use the **same auth, routing, storage, and metrics**, and the `id`
+in the response is the id of the stored row either way. They differ in the
+request and response format.
 
 > **Streaming:** `/v1/chat/completions` accepts `"stream": true` and emits
-> buffered SSE with text and indexed tool-call deltas. The upstream call finishes
-> first; this is not upstream token streaming and does not reduce first-token latency.
+> buffered SSE with text and indexed tool-call deltas. OctoHub waits for the whole
+> upstream answer first, so this is not token streaming and the first token does
+> not arrive sooner.
 > Set `"stream_options": {"include_usage": true}` to receive a final usage-only
 > chunk (`choices: []`) before `[DONE]`. Other chunks have `usage: null` when
 > requested; without this option no usage chunk is emitted.
 
-All client responses include an `X-Request-Id` header
-(`src/main.rs:198`). Use it to correlate against server logs and
-metrics.
+Every response has an `X-Request-Id` header. Use it to find the request in the
+server logs.
 
 ## `GET /health`
 
 No auth. Returns `200 OK` with `{"status":"ok"}` if the process is up.
-This is a process-liveness probe — it does **not** check that the
-database is reachable, the configured providers are reachable, or that
-the master key is set. If you want readiness, hit `/v1/admin/keys` with
-the master key; a 200 means auth + DB both work.
-
-Use it as your `livenessProbe` in Kubernetes. For a deeper check, send a
-`/v1/embeddings` request with a 1-token input against a cheap model.
+It does **not** check that the database or the configured providers are
+reachable, or that the master key is set. Use it as your `livenessProbe` in
+Kubernetes. To check that the server is ready, call `/v1/admin/keys` with the
+master key: a 200 means the key is right and the database answers. To test the
+whole path including a provider, send a `/v1/embeddings` request with a 1-token
+input to a cheap model.
 
 ## `POST /v1/completions`
 
-OpenAI Responses API-compatible. Request body deserialized into
-`CreateCompletionRequest` at `src/api/types.rs:5`–`48`.
+OpenAI Responses API-compatible. The fields are defined in
+`CreateCompletionRequest` in `src/api/types.rs`.
 
 ### Request schema
 
@@ -96,12 +99,11 @@ OpenAI Responses API-compatible. Request body deserialized into
 
 ### `input` shapes
 
-`Input` is an untagged enum (`src/api/types.rs:87`–`94`):
+`input` is either a string or an array:
 
 - **String** — `"input": "hello"` becomes a single user message.
 - **Array of items** — `"input": [{"type": "message", "role": "user", "content": "..."}]`.
-  Each item is `InputItem` (`src/api/types.rs:99`–`122`), an internally
-  tagged enum keyed on `type`, with exactly **four** variants:
+  Each item has a `type`, which is one of **four**:
   - `message` — a conversation turn; `content` is a string or an array
     of content parts (`input_text`, `input_image`, `input_video`).
     Images and videos are parts **inside** a message, not standalone
@@ -110,19 +112,16 @@ OpenAI Responses API-compatible. Request body deserialized into
   - `function_call` — a prior assistant tool call replayed by the client.
   - `reasoning` — a prior assistant thinking block replayed by the client.
 
-The authoritative list is the `InputItem` enum in `src/api/types.rs:99`.
+The code defines them in the `InputItem` enum in `src/api/types.rs`.
 
 ### Multi-turn chains (`previous_completion_id`)
 
 Set `"previous_completion_id": "<id from a prior response>"` to continue
-a conversation. OctoHub loads the prior completion from storage, replays
-its full exchange (user + assistant messages, including any reasoning
-blocks), and pre-pends them to the new request before calling the
-provider. The handler that walks the chain is at
-`src/proxy/engine.rs:79`; reasoning-block replay is at
-`src/proxy/engine.rs:248`.
+a conversation. OctoHub loads the earlier turns from the database (user and
+assistant messages, including any reasoning blocks), puts them before your new
+input, and sends everything to the provider. You only send the new message.
 
-Practical effects:
+What this means for you:
 
 - **Reasoning models** (DeepSeek, o1, etc.) keep their chain-of-thought
   context across turns — without this, follow-up turns look like
@@ -138,14 +137,16 @@ Practical effects:
 
 ### Upstream prompt-cache keys
 
-OctoHub derives opaque keys itself. OpenAI requests reuse one key per
-authenticated OctoHub API key, even across separate chains and classic chat
-requests. On OpenAI models before GPT-5.6 this can help route reusable prefixes;
-on GPT-5.6 and later the key separates cache accounting, not routing.
+You don't set OpenAI's `prompt_cache_key`; OctoHub does. All OpenAI requests made
+with one client key get the same cache key, also across separate conversations and
+chat requests. On OpenAI models before GPT-5.6 this can help route requests with
+the same prefix to the same cache; on GPT-5.6 and later the key only separates
+cache accounting, not routing.
 
-OctoHub does not set this hint for other providers, including ChatGPT, where
-reusing it across sibling turns could share turn state. Provider-native cache
-controls are unchanged. A key does not guarantee a cache hit.
+OctoHub does not send a cache key to other providers. That includes `chatgpt`,
+where parallel turns with the same key could share state. Your own cache markers
+(`cache_control`) are passed on unchanged. A cache key does not guarantee a cache
+hit.
 
 ### Cache pre-warm (`cache_prewarm`)
 
@@ -154,18 +155,18 @@ client waits, the way Anthropic's `max_tokens: 0` request does. Send the same
 request the cached turn sent (same `previous_completion_id`, input, tools and
 cache markers) with the flag set:
 
-- It goes only to the provider that served the chain, never a rotation or a
-  failover lane: the cache lives on that provider.
-- When that provider has a keepalive policy for the model (Anthropic today),
-  the hub makes a cache-only call; the completion is stored and billed like any
-  other and reports the `cache_read_tokens` it refreshed.
-- Any other lane gets an empty reply with zero usage and `cost: 0`, no upstream
-  call and nothing stored. A client treats the zero cache read as a miss and
-  stops pinging.
+- It goes only to the provider that served the conversation, because the cache
+  lives there. OctoHub never tries another provider for it.
+- Anthropic, Ollama, another OctoHub, and Claude models on OpenRouter support
+  this. OctoHub makes a cache-only call, stores and bills it like any other
+  completion, and reports the `cache_read_tokens` it refreshed.
+- With any other provider you get an empty reply with zero usage and `cost: 0`;
+  OctoHub makes no upstream call and stores nothing. Treat the zero cache read as
+  a miss and stop pinging.
 
 ### `text.format` — structured output
 
-Two variants (`src/api/types.rs:75`–`84`):
+There are two formats:
 
 - **`json_object`** — the model is told to emit a JSON object; no
   schema enforcement.
@@ -173,23 +174,20 @@ Two variants (`src/api/types.rs:75`–`84`):
   provided schema; `strict: true` enables strict adherence when the
   upstream provider supports it.
 
-A `json_schema` request is routed only to the model's lanes whose provider
-guarantees the schema (octolib's `enforces_response_schema`), in their
-configured order. Lanes that could only approximate it — a forced tool
-call or `json_object` mode — are skipped. When no lane of the model
-qualifies, the request fails with 400 before any upstream call.
-`json_object` requests use every lane.
+A `json_schema` request goes only to providers that guarantee the schema.
+OctoHub skips the alias's other providers, which could only imitate it with a
+forced tool call or `json_object` mode. If no provider of the model qualifies,
+the request fails with 400 before any upstream call. `json_object` requests can
+go to any provider of the model.
 
 ### Response shape
 
-A successful response is the upstream provider's `Completion` (from
-`octolib`), serialized to JSON. The proxy is a **pass-through** for the
-response body — it does not reshape what providers return. Fields you
-can rely on:
+The response has the same format whichever provider answered. Fields you can
+rely on:
 
 - `id` — pass this back as `previous_completion_id` for the next turn
-- `model` — the resolved model name
-- `provider` — the resolved provider name
+- `model` — the provider's name for the model, without the provider prefix
+- `provider` — the provider that answered
 - `output` — the model's output (text, tool calls, reasoning, etc.)
 - `usage.input_tokens`, `usage.output_tokens` — surfaced in metrics and
   logs
@@ -199,77 +197,83 @@ can rely on:
   attached a `json_schema` and the provider returned conforming output
 - `created_at` — Unix seconds
 
-The response does **not** echo `previous_completion_id`
-(`CreateCompletionResponse`, `src/api/types.rs:240`); the chain link you
-sent is recorded in storage, not returned in the body.
+The response does **not** repeat `previous_completion_id`; OctoHub stores the
+link but does not return it.
 
 ### Error responses
 
-The HTTP status code is computed by `classify_engine_error` at
-`src/api/handler.rs:233`:
-
-| Condition | Status | Body |
+| Condition | Status | Message |
 |---|---|---|
-| `MODEL_FORBIDDEN_MARKER` in the error | `403 Forbidden` | The model name + "is not permitted for this API key" |
-| Unknown model, resolution failure, invalid request | `400 Bad Request` | The error text |
-| Anything else (upstream failure, internal error) | `500 Internal Server Error` | The full `anyhow` chain via `{:#}` formatting |
-| Missing/invalid `Authorization` header | `401 Unauthorized` | `"Missing API key"` or `"Invalid or revoked API key"` |
-| `serde_json` parse failure on the body | `400 Bad Request` | `"Invalid request JSON: …"` |
-| Request body over 16 MiB (`MAX_REQUEST_BODY_BYTES`); on media create routes, over one base64 source at `media.max_source_bytes` + 1 MiB (`media_body_limit`, 28 MiB at the default) | `413 Payload Too Large` | `"Request body exceeds N MiB"` — rejected before any upstream call |
+| The model is not on the key's `allowed_models` list | `403 Forbidden` | The model name + "is not permitted for this API key" |
+| Unknown model, no provider that guarantees the `json_schema`, invalid request | `400 Bad Request` | The error text |
+| The model can't read an attached image or video | `400 Bad Request` | The error text, with `error.type = "modality_not_supported"` |
+| Every provider's rate window is used up, or the key's owner stayed at its `owner_concurrency` limit | `429 Too Many Requests` | The error text; a used-up rate window adds `Retry-After` |
+| No provider slot came free within `provider_queue_timeout_secs` | `503 Service Unavailable` | The timeout |
+| The provider call took longer than `upstream_timeout_secs` | `504 Gateway Timeout` | The timeout |
+| The provider answered with a 4xx | The same 4xx | The full error, including the provider's text |
+| Anything else (provider 5xx, internal error) | `500 Internal Server Error` | The full error, including the provider's text |
+| Missing/invalid `Authorization` header | `401 Unauthorized` | `"Missing API key"` or `"Invalid, expired or revoked API key"` |
+| The body is not valid JSON for this endpoint | `400 Bad Request` | `"Invalid request JSON: …"` |
+| Request body over 16 MiB; on media create routes, over one base64 source at `media.max_source_bytes` + 1 MiB (28 MiB at the default) | `413 Payload Too Large` | `"Request body exceeds N MiB"` — rejected before any upstream call |
+
+With `server.expose_upstream_errors = false`, OctoHub replaces the provider's
+text with its own sentence; see
+[03 — Configuration](./03-configuration.md#hiding-upstream-errors). Requests on
+an owner's own provider key have their own rules; see
+[06 — Admin API](./06-api-admin.md#routing-and-usage).
 
 ### A note on retries
 
-OctoHub does **not** retry upstream failures on the client's behalf.
-When a provider is down, you get a 5xx back, and you decide whether to
-retry. This is deliberate — silent retries can blow through token
-budgets and make a hung provider look like a slow but successful call.
-Use your SDK's retry policy.
+When a provider answers with 429 or a 5xx, OctoHub retries the same provider: up
+to 3 times for completions, 4 for embeddings, and 2 for evaluations, all within
+`upstream_timeout_secs`. It does not retry calls on an owner's own provider key.
 
-If you want OctoHub to load-balance across providers, that's the
-`[models]` config — see [03 — Configuration](./03-configuration.md).
-The list is sampled **once per request**, randomly.
+If the call still fails, OctoHub tries the alias's next provider when failover is
+on (`failover_on_error`, or an
+[ordered alias](./09-providers.md#ordered-aliases-routing)). A 400 never moves on,
+because the request itself is wrong. Otherwise you get the error, and you decide
+whether to retry.
+
+To spread load across providers, list several under one alias in `[models]`; see
+[03 — Configuration](./03-configuration.md#models-and-embedding_models).
 
 ## `GET /v1/completions` — WebSocket
 
 ### Handshake and authentication
 
-Upgrade `/v1/completions` over **HTTP/1.1**, using `ws://` or `wss://` as
-appropriate for the deployment. Include `Authorization: Bearer <client-key>`
-in the upgrade request. A successful handshake returns HTTP `101 Switching
-Protocols`; the existing `POST /v1/completions` request/response contract is
-unchanged. HTTP/2 WebSocket upgrade is not supported.
+Open a WebSocket on `/v1/completions` over **HTTP/1.1**, with `ws://` or, behind
+TLS, `wss://`. Send `Authorization: Bearer <client-key>` in the upgrade request.
+A successful handshake returns HTTP `101 Switching Protocols`. WebSocket over
+HTTP/2 is not supported.
 
-This is a machine-to-machine bearer endpoint. **Any `Origin` header is
-rejected with HTTP `403`**, even for an otherwise valid upgrade; it is not a
-browser WebSocket API. Invalid or malformed upgrades are checked before
-authentication and return HTTP `400`. A valid handshake without a bearer
-token returns HTTP `401`; invalid or revoked client keys also use the
-existing `401` authentication errors. The implementation is
+This endpoint is for server-side clients, not browsers. **Any `Origin` header is
+rejected with HTTP `403`**, even on an otherwise valid upgrade. OctoHub checks
+the upgrade before the key: a malformed upgrade returns HTTP `400`, and a valid
+one with a missing, invalid, expired or revoked key returns the same `401` errors
+as `POST`. The implementation is
 [`src/api/websocket.rs`](../src/api/websocket.rs).
 
-The client key is authenticated both at the handshake and **for every
-request message**, so revocation, allowed-model edits, and owner edits take
-effect on subsequent requests without reconnecting. Each request reads a
-fresh configuration snapshot instead of pinning the connection to its
-handshake configuration. The handshake's `X-Model-Purpose` and attribution
-headers (`X-Title`, `HTTP-Referer`, `X-OpenRouter-Categories`) are carried
-into each completion request; they are not additional JSON request fields.
+OctoHub checks the client key at the handshake and again **for every request
+message**, so a revoked key, a changed model list, or a changed owner applies to
+the next request without reconnecting. Each request also uses the current
+configuration, not the one from the handshake. Send `X-Model-Purpose` and the
+attribution headers (`X-Title`, `HTTP-Referer`, `X-OpenRouter-Categories`) with
+the handshake; they apply to every request on the connection. They are not JSON
+fields.
 
 ### Messages and final replies
 
-Send a **text message** containing the existing `CreateCompletionRequest`
-JSON object, exactly as for `POST`, with no outer request envelope:
+Send a **text message** with the same JSON object you would `POST`, without a
+wrapper:
 
 ```json
 {"model":"minimax-m2.7","input":"Say hi"}
 ```
 
-The shared completion engine supplies the same routing, chain replay,
-limits, storage, response body, and error mapping as `POST`. A completion
-is buffered: there are no token deltas, partial responses, or upstream
-streaming, and no promise of faster completion or earlier first-token
-delivery. Each request receives **one final text message** (shape shown as
-JSONC):
+Routing, chain replay, limits, storage, response body, and errors are the same
+as for `POST`. You get the whole answer at once: there are no token deltas or
+partial responses, and the model does not answer any faster than with `POST`. Each request gets **one
+final text message** (shown as JSONC):
 
 ```jsonc
 {
@@ -282,67 +286,62 @@ JSONC):
 }
 ```
 
-- `status` is the corresponding HTTP status: `200` on success, the existing
-  error status otherwise.
-- `body` is the existing completion response or error JSON **object**, not a
-  JSON-encoded string. Existing error discriminators are unchanged,
-  including `error.type = "modality_not_supported"`.
+- `status` is the HTTP status `POST` would return: `200` on success, the error
+  status otherwise.
+- `body` is the response or error JSON **object**, not a JSON-encoded string.
+  `error.type` has the same values as for `POST`, including
+  `modality_not_supported`.
 - Header names are **lowercase**, with **string** values. `content-type`
   is `application/json`; `x-request-id` is a **fresh ULID for each reply**,
   not the handshake's request ID. A valid client-supplied `X-Request-Id`
-  is used only for the HTTP handshake. A rate-window `429` preserves the
-  existing `Retry-After` header as `headers["retry-after"]` when supplied
-  by the shared handler; its seconds value is a string.
+  is used only for the HTTP handshake. When a `429` comes with `Retry-After`,
+  you find it in `headers["retry-after"]`, in seconds, as a string.
 
 ### Sequencing and transport limits
 
-There is **one in-flight request per connection**. The client must wait
-for the final reply before sending its next request. Pipelining closes the
-socket with `1008` (policy violation); requests are not accumulated in an
-application backlog. Use native WebSocket **Ping/Pong** for transport
-liveness; control frames remain supported while a completion is pending.
+A connection handles **one request at a time**. Wait for the final reply before
+you send the next request. OctoHub does not queue requests for you: sending one
+early closes the socket with `1008` (policy violation). To check that the
+connection is alive, use WebSocket **Ping/Pong**; it also works while a
+completion is running.
 
 | Condition | Result |
 |---|---|
 | Incoming frame or complete request message exceeds **16 MiB** | Close `1009` (message too big) |
-| Single outgoing serialized envelope (status, headers, and body together) exceeds **64 MiB** | Close `1009` (message too big) |
+| One reply (status, headers, and body together) exceeds **64 MiB** | Close `1009` (message too big) |
 | Binary message | Close `1003` (unsupported data) |
 | Malformed WebSocket protocol frame (for example, unmasked client text) | Close `1002` (protocol error) |
-| Another request before the previous reply | Close `1008` (policy violation), no backlog |
+| Another request before the previous reply | Close `1008` (policy violation) |
 | Malformed HTTP upgrade | HTTP `400`, before upgrade |
 | Any `Origin` header | HTTP `403`, before upgrade |
+| The server is shutting down | HTTP `503`, before upgrade |
+| Checking the key took longer than **10 seconds** | HTTP `504`, before upgrade |
 
-Acceptance through the first headers, including HTTP protocol detection,
-is bounded to **10 seconds**. Every HTTP/1 request has a 10-second
-header-read limit, including non-WebSocket routes. Handshake authentication,
-HTTP upgrade completion (`OnUpgrade`), and transport send/flush/close
-operations each have fixed **10-second** bounds. These are transport bounds, not a
-10-second completion deadline; existing owner/provider queue and upstream
-timeouts still govern completion work. There are no new WebSocket timeout
-configuration fields.
+A new connection has **10 seconds** to send its first request headers, and every
+HTTP/1 request, WebSocket or not, has 10 seconds to send its headers. Checking
+the key, completing the upgrade, and each send, flush or close may take **10
+seconds** each. None of this limits the completion itself: the owner queue,
+provider queue and upstream timeouts do. You can't change these 10-second limits.
 
 ### Disconnect and shutdown
 
-When the caller closes the socket, the local request future is cancelled
-and its permits are released. Cancellation **cannot roll back** an
-already-issued provider call or a running blocking database write.
+When you close the socket, OctoHub drops the request and frees its slots. It
+**cannot undo** a provider call already sent or a database write already running.
 
-The existing `server.shutdown_timeout_secs` bounds graceful drain.
-Idle sockets close with `1001` (going away). A busy socket lets its current
-request finish within that bound, sends its reply, then closes with `1001`.
-No new requests are accepted during drain, and overdue work is aborted
-when the drain bound expires.
+When the server shuts down, idle sockets close with `1001` (going away). A busy
+socket finishes its current request, sends the reply, and then closes with
+`1001`. OctoHub accepts no new requests meanwhile, and aborts what is still
+running after `server.shutdown_timeout_secs`.
 
-The HTTP `GET` handshake has its own request metrics and tracing. Each
-completion message is observed as `POST /v1/completions` through the
-shared engine and existing error/metric helpers; see
+In logs and metrics, the handshake counts as a `GET` request and each completion
+message as `POST /v1/completions`; see
 [07 — Observability](07-observability.md#websocket-completions).
 
 ## `POST /v1/chat/completions`
 
 Classic OpenAI Chat Completions. Point any OpenAI-compatible client here
-by setting `base_url = "http://127.0.0.1:8080/v1"`. Internally this is
-identical to `/v1/completions` — same engine, same DB row, same auth.
+by setting `base_url = "http://127.0.0.1:8080/v1"`. Auth, routing, and storage
+are the same as for `/v1/completions`.
 
 ### Request schema
 
@@ -363,7 +362,7 @@ identical to `/v1/completions` — same engine, same DB row, same auth.
 
 `temperature`, `top_p` — deprecated: accepted and ignored; the model's default sampling applies.
 
-Message conversion (transparent to the caller):
+OctoHub converts the messages for you:
 
 | Classic role | Becomes |
 |---|---|
@@ -376,16 +375,16 @@ Message conversion (transparent to the caller):
 
 ```jsonc
 {
-  "id": "cmpl_01JXXXXXXXXXX",   // DB completion id
+  "id": "cmpl_3f0c…",           // id of the stored completion
   "object": "chat.completion",
   "created": 1749300000,
-  "model": "minimax:minimax-m2.7",
+  "model": "minimax-m2.7",
   "choices": [{
     "index": 0,
     "message": {
       "role": "assistant",
-      "content": "Rust is a systems language…",
-      "tool_calls": null          // populated when the model calls a tool
+      "content": "Rust is a systems language…"
+      // "tool_calls": [...]      // present only when the model calls a tool
     },
     "finish_reason": "stop"       // always a string; "stop" fallback
   }],
@@ -397,8 +396,8 @@ Message conversion (transparent to the caller):
 }
 ```
 
-Reasoning blocks from thinking models are not included (invisible to
-classic clients by design).
+The response leaves out reasoning blocks from thinking models, because classic
+clients don't expect them.
 
 ### Python SDK example
 
@@ -418,8 +417,8 @@ print(resp.choices[0].message.content)
 
 ## `POST /v1/embeddings`
 
-Schema: `CreateEmbeddingRequest` at `src/api/types.rs:333`.
-Handler: `handle_create_embedding` at `src/api/handler.rs:146`.
+Schema: `CreateEmbeddingRequest` in `src/api/types.rs`.
+Handler: `handle_create_embedding` in `src/api/handler.rs`.
 
 ```jsonc
 {
@@ -439,13 +438,12 @@ Or batched:
 
 The model is resolved through `[embedding_models]` (not `[models]`).
 Aliases defined in `[models]` are **not** available for embedding calls
-and vice versa — they're separate maps (`src/config.rs:66` and `:69`).
+and vice versa — they're separate maps.
 
 ### Response
 
-The body is **just the raw embedding vector(s)** — there is no envelope,
-no `model`/`provider`/`usage` fields. `CreateEmbeddingResponse` is an
-untagged enum (`src/api/types.rs:390`) whose shape mirrors the input:
+The body is **just the raw embedding vector(s)**, with no `model`, `provider` or
+`usage` fields around them. Its shape follows the input:
 
 - **Single string input** → one flat array of floats:
 
@@ -459,11 +457,10 @@ untagged enum (`src/api/types.rs:390`) whose shape mirrors the input:
   [[0.012, -0.044, ...], [0.031, 0.057, ...], ...]
   ```
 
-Token usage is **not** in the response body. It is approximated
-internally (`input_chars / 4`, `src/proxy/engine.rs:433`), recorded into
-the `octohub_embedding_tokens_total{direction="in"}` counter, and stored
-on the embedding row for the admin API — but the client receives only the
-vectors. Embeddings have no "output" token side.
+Token usage is **not** in the response body. OctoHub takes the count the provider
+reports, or estimates it when the provider reports none. You find it in the
+`octohub_embedding_tokens_total{direction="in"}` counter and, per request, in the
+admin API. Embeddings have no output tokens.
 
 ### Errors
 
@@ -492,12 +489,12 @@ Handler: `handle_create_evaluation` in `src/api/handler.rs`.
 `"model": "auto"` first resolves to an `[evaluation_models]` alias: the key
 owner's stored `evaluation` entry, then `[auto].evaluation` (never
 `default`, which names a chat model); none is a 400. The resolved alias
-must also be in the key's `allowed_models`, and `input_model` keeps `auto`.
+must also be in the key's `allowed_models`. The stored row keeps `auto` as its
+`input_model`.
 
-The model is resolved through `[evaluation_models]`, with the same
-rotation, rate-window admission and optional provider failover as
-embeddings. The request goes to octolib's `EvaluationProvider` for the
-chosen candidate; there is no job to poll.
+The model is resolved through `[evaluation_models]`. Provider choice, rate
+limits, and optional failover work as for embeddings. The answers come back in
+the same response; there is no job to poll.
 
 ### Response
 
@@ -517,17 +514,17 @@ chosen candidate; there is no job to poll.
 }
 ```
 
-`usage.cost` is octolib's published rate applied to the tokens (Jev:
-$0.042 per 1M input, output free); it is `null` when no rate is known.
-Tokens are counted against the provider's windows and recorded in
-`octohub_evaluation_tokens_total` in both directions.
+`usage.cost` is the provider's published rate applied to the tokens (Jev:
+$0.042 per 1M input, output free); it is `null` when no rate is known. Input and
+output tokens count toward the provider's token windows and appear in
+`octohub_evaluation_tokens_total`.
 
 ### Errors
 
-Same classification rules as completions. octolib's typed evaluation
-errors map directly: a request the provider or octolib rejected → 400,
-upstream rate limit → 429 with `Retry-After`, upstream authentication or
-permission failure → 401/403, anything else upstream → 500.
+Same rules as for completions. An invalid request, model name, or provider name
+returns 400, whether OctoHub or the provider refuses it. A provider rate limit returns 429, with `Retry-After` when the provider says
+how long to wait. A provider authentication or permission failure returns
+401/403, any other provider 4xx keeps its status, and the rest returns 500.
 
 ## Examples
 
@@ -616,21 +613,23 @@ alongside `previous_completion_id` to continue the chain.
 ```
 client request
   │
-  ├─ X-Request-Id extracted (passthrough or fresh ULID)            src/main.rs:183
-  ├─ HTTP/1 or HTTP/2 detected, keep-alive off                     src/main.rs:138
-  ├─ in_flight gauge incremented                                   src/metrics.rs:187
-  ├─ route label classified                                        src/main.rs:163
-  ├─ span opened: req_id, method, route, path, remote, ...
+  ├─ HTTP/1 or HTTP/2 detected                                     src/server.rs
+  ├─ route label chosen for logs and metrics                       src/main.rs
+  ├─ X-Request-Id taken from the request, or a new ULID            src/main.rs
+  ├─ log fields opened: req_id, method, route, path, remote, ...   src/main.rs
+  ├─ in_flight gauge incremented                                   src/metrics.rs
   │
-  ├─ auth: authenticate_client → 401 or ApiKey                     src/auth.rs:22
-  ├─ allow-list: ensure_model_allowed → 403 or continue            src/proxy/engine.rs:781
-  ├─ body parsed as CreateCompletionRequest                        src/api/handler.rs:76
-  ├─ chain replay (if previous_completion_id)                      src/proxy/engine.rs:79
-  ├─ provider permit acquired (blocks if at concurrency limit)     src/proxy/limiter.rs:49
+  ├─ client key checked → 401 or continue                          src/auth.rs
+  ├─ body parsed as CreateCompletionRequest → 400 or continue      src/api/handler.rs
+  ├─ model checked against the key's list → 403 or continue        src/proxy/engine.rs
+  ├─ owner slot taken (waits if the owner is at its limit)         src/proxy/limiter.rs
+  ├─ chain replay (if previous_completion_id)                      src/proxy/engine.rs
+  ├─ provider chosen from the alias                                src/proxy/engine.rs
+  ├─ provider slot taken (waits if at its concurrency limit)       src/proxy/limiter.rs
   ├─ upstream call (octolib)
-  ├─ record metric: octohub_completions_total, _tokens_total       src/metrics.rs:203
-  ├─ persist completion row (input, output, usage, provider, ...)
-  └─ response: provider output verbatim + X-Request-Id
+  ├─ completion row stored (input, output, usage, provider, ...)   src/storage/
+  ├─ metrics: octohub_completions_total, _tokens_total             src/metrics.rs
+  └─ response + X-Request-Id; HTTP/1 connections close here
 ```
 
 
@@ -642,8 +641,8 @@ client request
 `POST /v1/audio/transcriptions`, plus `GET /v1/media/{id}`,
 `POST /v1/media/{id}/cancel` and `GET /v1/media/models`.
 
-They authenticate with the same client keys and honour the same `allowed_models`
-allow-list and owner concurrency budget as the endpoints above. Long jobs answer
-`202 Accepted` with a job id you poll.
+They take the same client keys. The four create endpoints also follow the key's
+`allowed_models` list and the owner's concurrency limit. A long job answers
+`202 Accepted` with a job id that you poll.
 
-See [11 — Media](./11-media.md) for the full contract.
+See [11 — Media](./11-media.md) for requests, responses, and errors.

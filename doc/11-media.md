@@ -1,9 +1,8 @@
 # 11 — Media
 
-OctoHub proxies image generation, video generation, speech synthesis and
-transcription behind the same API keys, quotas and usage logging as
-`/v1/completions`. Providers: `elevenlabs`, `fal`, `openrouter`, `replicate`,
-`runway`.
+OctoHub also makes images, videos, and speech, and transcribes audio, with the same
+API keys, limits, and usage records as `/v1/completions`. Providers: `cloudflare`,
+`elevenlabs`, `fal`, `higgsfield`, `minimax`, `openrouter`, `replicate`, `runway`.
 
 For the design rationale behind these choices, see
 [SPEC-media.md](./SPEC-media.md).
@@ -12,11 +11,12 @@ For the design rationale behind these choices, see
 
 ## Configuration
 
-Media aliases map to lists of `provider:model` mirrors, rotating with fallthrough
-when one is rate limited unless `[routing.models].<alias> = "ordered"` selects
-the first available lane and enables submit failover even with `failover_on_error`
-off. Unlisted aliases keep rotating regardless of `[routing].default`, and
-accepted jobs stay on their provider for polling:
+Each media alias has a list of `provider:model` entries ("lanes"). OctoHub starts
+at a random lane and skips the ones whose rate limit is used up. With
+`[routing.models].<alias> = "ordered"` it takes the first available lane instead,
+and if the provider fails when the job is submitted, it tries the next one, even with
+`failover_on_error` off. `[routing].default` does not apply to media aliases. Once
+a provider has accepted a job, the job stays there:
 
 ```toml
 [media_models]
@@ -27,8 +27,8 @@ accepted jobs stay on their provider for polling:
 
 A literal `provider:model` in a request bypasses the map, as it does elsewhere.
 
-Concurrency and rate windows reuse `[providers.<name>]` unchanged — the media
-adapters are keyed by the same provider names:
+Concurrency and rate limits come from the same `[providers.<name>]` tables as for
+chat models:
 
 ```toml
 [providers.fal]
@@ -36,10 +36,11 @@ concurrency = 8
 requests_per_minute = 60
 ```
 
-`tokens_per_minute` / `tokens_per_day` do not apply: media providers report no
-tokens, so those windows are never fed.
+Media calls don't count toward `tokens_per_minute` / `tokens_per_day`, because
+media providers report no tokens. But if chat calls to the same provider have used
+up a token window, OctoHub skips that provider for media too.
 
-Optional transport knobs:
+Optional size limits and timeouts:
 
 ```toml
 [media]
@@ -49,41 +50,46 @@ polling_interval_secs = 2
 submit_timeout_secs = 120
 ```
 
-Wait deadlines reuse `server.upstream_timeout_secs`.
+How long a request waits for the result is set by `server.upstream_timeout_secs`.
 
-To point an adapter at a self-hosted or gateway-fronted endpoint:
+To send a provider's calls to your own endpoint, for example a gateway:
 
 ```toml
 [media_providers.fal]
 api_base = "https://fal.internal.example"
 ```
 
-This is exported into the adapter's own environment variable at startup, so
-there is exactly **one custom endpoint per adapter** per deployment. An
-already-set environment variable wins.
+This works for `elevenlabs`, `fal`, `openrouter`, `replicate`, and `runway`, with
+**one custom endpoint per provider** in each deployment. OctoHub sets the
+provider's environment variable from it at startup; if that variable is already
+set, it wins.
 
-Bad configuration fails at boot, not on the first paid request: an unknown
-provider, a malformed `provider:model`, an empty mirror list, or an alias that
-collides with `[models]` / `[embedding_models]` all refuse to start.
+OctoHub refuses to start with a bad media configuration, so you don't find out on
+the first paid request. It checks for an unknown provider, a malformed
+`provider:model`, an empty list, and an alias that is also in `[models]` or
+`[embedding_models]`.
 
 ---
 
 ## Provider credentials
 
-Upstream keys are read from the server's environment by octolib, exactly as for
-the LLM providers — OctoHub never accepts them from a client.
+Provider keys come from the server's environment, as for the chat providers.
+Clients can't send them.
 
 | Provider | Variable |
 |---|---|
+| `cloudflare` | `CLOUDFLARE_API_KEY` and `CLOUDFLARE_ACCOUNT_ID` |
 | `elevenlabs` | `ELEVENLABS_API_KEY` |
 | `fal` | `FAL_API_KEY` |
+| `higgsfield` | `HIGGSFIELD_API_KEY`, as `<key_id>:<key_secret>` |
+| `minimax` | `MINIMAX_API_KEY` |
 | `openrouter` | `OPENROUTER_API_KEY` |
 | `replicate` | `REPLICATE_API_KEY` |
 | `runway` | `RUNWAY_API_KEY` |
 
-A missing key surfaces as `500 configuration_error` on the first request that
-routes to that provider, not at startup — a deployment can legitimately
-configure a provider it has no key for yet.
+If a key is missing, OctoHub still starts, so you can configure a provider before
+you have its key. Requests that go to that provider return
+`500 configuration_error`.
 
 ## Endpoints
 
@@ -93,8 +99,8 @@ configure a provider it has no key for yet.
 | POST | `/v1/videos` | text-to-video, image-to-video, extend, edit |
 | POST | `/v1/audio/speech` | text to speech |
 | POST | `/v1/audio/transcriptions` | speech to text |
-| GET | `/v1/media/{id}` | fetch or advance a job |
-| POST | `/v1/media/{id}/cancel` | best-effort remote cancellation |
+| GET | `/v1/media/{id}` | get a job's status and result |
+| POST | `/v1/media/{id}/cancel` | ask the provider to cancel a job; not every provider can |
 | GET | `/v1/media/models` | capabilities, parameter schema, price |
 
 All take a client key, exactly like `/v1/completions`:
@@ -118,13 +124,13 @@ Shared by all four:
 ```jsonc
 {
   "model": "flux",                    // alias, or "provider:model"
-  "wait": true,                       // false returns 202 immediately
+  "wait": true,                       // false returns without waiting for the job
   "provider_options": { "fal": { … } },
   "unsupported_parameters": "error"   // "error" (default) | "warn_and_drop"
 }
 ```
 
-Task-specific fields map one-to-one onto octolib's request structs:
+Fields for each task:
 
 ```jsonc
 // /v1/images/generations
@@ -161,18 +167,19 @@ Anything else is a 400.
 ```
 
 `file`, `provider_file` and `object_storage` are rejected: a client-supplied
-path would read the *server's* filesystem. Decoded base64 is checked against
-`media.max_source_bytes` before anything reaches a provider, and inline payloads
-are never written to the database — the stored request keeps the shape and the
-byte count, not the bytes. Because media rows store no payload, a media create
-body may exceed the 16 MiB completion cap: it is sized to hold one source at
-`media.max_source_bytes` after base64, plus 1 MiB (28 MiB at the default).
+path would read the *server's* filesystem.
+
+A base64 input may be up to `media.max_source_bytes` after decoding; OctoHub checks
+this before it calls a provider. The whole request body may be larger than the
+16 MiB allowed for completions: it has room for one input of that size in base64,
+plus 1 MiB (28 MiB at the default). The database never gets the input's bytes, only
+its type and size.
 
 ### Provider-native parameters
 
 Portable fields (`prompt`, `count`, `seed`, `size`, `duration_secs`,
-`negative_prompt`, `output_format`) behave the same everywhere. Anything else
-goes under the provider's own namespace and is passed through verbatim:
+`negative_prompt`, `output_format`) mean the same for every provider. Put anything
+else under the provider's name, and OctoHub passes it on as it is:
 
 ```jsonc
 "provider_options": {
@@ -184,33 +191,33 @@ goes under the provider's own namespace and is passed through verbatim:
 }
 ```
 
-`field_map` remaps a portable name onto whatever the endpoint actually calls it,
-so portable `prompt` keeps working against an endpoint whose field is `text`.
+`field_map` is for endpoints that use other field names: here your `prompt` is sent
+as `text`. It works for `fal`, `higgsfield`, and `replicate`.
 
-Send every namespace at once when an alias spans providers — only the winning
-candidate's namespace is forwarded, and the rest are dropped:
+If an alias has several providers, send the options for all of them. OctoHub
+passes on only those of the provider it picked:
 
 ```jsonc
 "provider_options": { "fal": {…}, "replicate": {…} }
 ```
 
-`unsupported_parameters` decides what happens when the adapter cannot honour a
-parameter: `"error"` fails before money is spent (correct for production);
-`"warn_and_drop"` drops it and returns a warning (useful when an alias fans out
-across providers with uneven support).
+`unsupported_parameters` decides what happens when the provider doesn't support a
+parameter. `"error"` refuses the request before it costs anything; use it in
+production. `"warn_and_drop"` leaves the parameter out and returns a warning; use it
+when the providers of an alias support different parameters.
 
-`provider_options.<provider>.cost_estimate` is rejected — pricing is resolved
-server-side.
+`provider_options.<provider>.cost_estimate` is rejected, because the server works
+out the price.
 
 ---
 
 ## Responses
 
-One envelope for every task, terminal or not:
+Every task returns the same object, whether the job is finished or still running:
 
 ```jsonc
 {
-  "id": "med_01J…",
+  "id": "med_3f0c…",
   "object": "media",
   "task": "text_to_image",
   "status": "succeeded",
@@ -243,64 +250,63 @@ Transcriptions add a `result` object with `text`, `language`, `segments` and
 `words`.
 
 **`202 Accepted`** means the job is still running — same body, `status` of
-`queued` or `running`, empty `artifacts`. You get it when `wait: false`, or when
-the inline wait hit `server.upstream_timeout_secs`. A timeout is not a failure:
-the job id is live and the work is not lost.
+`queued` or `running`, empty `artifacts`. You get it with `wait: false`, or when
+the job takes longer than `server.upstream_timeout_secs`. That is not a failure: the
+job goes on, and you get the result with its id. Some providers, such as
+ElevenLabs, answer in the same call; then you get `200` with the result even with
+`wait: false`.
 
 ```bash
 # submit without waiting
 curl -sX POST http://127.0.0.1:8080/v1/videos \
   -H "Authorization: Bearer <client-key>" \
   -d '{"model":"veo","prompt":"a boat at dawn","duration_secs":8,"wait":false}'
-# → 202 {"id":"med_01J…","status":"queued"}
+# → 202 {"id":"med_3f0c…","status":"queued"}
 
-# poll until terminal
-curl -s http://127.0.0.1:8080/v1/media/med_01J… \
+# poll until the job is finished
+curl -s http://127.0.0.1:8080/v1/media/med_3f0c… \
   -H "Authorization: Bearer <client-key>"
 # → 200 {"status":"succeeded","artifacts":[…]}
 ```
 
-Polling advances a job, and a background sweep (every 60 s) polls the jobs
-nobody polls: an open job older than five minutes is polled once per pass, and
-one still unfinished after 24 hours is marked `failed`. A terminal record is
-served from the database with no upstream call and is never rewritten, so the
-first outcome stored, `completed_at` included, is the one that is billed.
+Each time you poll, OctoHub asks the provider for the job's status. If you stop
+polling, OctoHub does it for you: every 60 seconds it checks up to 50 open jobs that
+are older than five minutes. A job still unfinished after 24 hours is marked
+`failed`. Once a job is finished, its record comes from the database and never
+changes, so its cost and `completed_at` stay the same.
 
-A job the provider reports finished whose output cannot be read as this
-endpoint's media — a music model posted to the image route, say — ends `failed`
-with `error.category` `invalid_response` and the raw output in
-`error.provider_metadata`. It is never left running. fal endpoints are also
-checked before submission against fal's own model catalog: a route the endpoint
-does not make is refused with `400 media_task_not_supported`, before anything is
-billed.
+If the provider's output is not what the endpoint makes, for example because you
+sent a music model to the image route, the job ends as `failed`, with
+`error.category` `invalid_response` and the raw output in
+`error.provider_metadata`. For fal, OctoHub checks this in fal's model catalog
+before it submits the job, and refuses the request with
+`400 media_task_not_supported` before anything is billed.
 
-Records are scoped to the key that created them; another key's id returns 404,
-not 403.
+A key can read only its own jobs; another key's id returns 404, not 403.
 
 ---
 
 ## Cost
 
-Cost is resolved by octolib and recorded by OctoHub. `usage.cost` is the number
-billed and `usage.cost_source` says where it came from:
+`usage.cost` is the cost of the request, and `usage.cost_source` says where the
+number comes from:
 
 | `cost_source` | Meaning |
 |---|---|
 | `provider` | The upstream returned a dollar amount. OpenRouter and Replicate do this. |
-| `estimate` | Computed locally from octolib's reference rate table. |
-| `unavailable` | Nothing could price it — `cost` is `null` and a `cost_unavailable` warning is attached. |
+| `estimate` | Computed from the reference prices that come with OctoHub (in the octolib library). |
+| `unavailable` | The price is not known: `cost` is `null` and the response has a `cost_unavailable` warning. |
 
-`null` is not zero. A request nothing could price is recorded as unpriced, never
-as free, and shows up in `octohub_media_cost_unknown_total` rather than silently
-dragging the spend total down.
+`null` is not zero: the request did cost something, but OctoHub doesn't know how
+much, and `total_cost` doesn't include it. Watch
+`octohub_media_cost_unknown_total` to see how often this happens.
 
-Known gaps today: transcription is unpriced on every provider (Scribe bills
-input-audio duration, which is not reported back), and OpenRouter's streamed
-speech produces no usage at all.
+One known gap: transcription with ElevenLabs Scribe has no price, because Scribe bills
+by the length of the audio and doesn't report that length.
 
-`GET /v1/admin/usage` gains `media_count` and `total_cost` alongside the token
-counts. `total_cost` sums completions, embeddings and media. Individual records
-— including in-flight jobs — are readable at `GET /v1/admin/media`.
+`GET /v1/admin/usage` shows `media_count` and `total_cost` next to the token
+counts. `total_cost` sums completions, embeddings, evaluations and media. Single
+records, running jobs included, are at `GET /v1/admin/media`.
 
 ---
 
@@ -314,16 +320,14 @@ octohub_media_cost_unknown_total{task,model,provider}
 ```
 
 `status` is `ok`, `failed`, `expired`, `cancelled`, `accepted` (202, still
-running), `rejected` (refused for the request's own shape or content) or `error`
-(a provider-side failure). Only outcomes feed per-model health; see
-[07 — Observability](./07-observability.md#media-metrics). Per-key labels
-follow the existing `metrics.per_key` switch.
+running), `rejected` (refused because of the request itself) or `error`
+(the provider failed). [07 — Observability](./07-observability.md#media-metrics)
+explains each status and which ones count for model health. With
+`metrics.per_key`, the request counter also has a label for the key.
 
-There is no outstanding-jobs gauge. An accurate one would have to count
-non-terminal rows in the database, and an in-process counter would be wrong the
-moment a job is polled by a different replica or survives a restart. The
-existing `octohub_requests_in_flight{route}` already covers requests currently
-blocked on a media job.
+There is no metric for the number of open jobs. Look at `GET /v1/admin/media` for
+those. `octohub_requests_in_flight{route}` counts the requests that are waiting for
+a media result right now.
 
 ---
 
@@ -334,22 +338,26 @@ Standard OpenAI envelope, `{"error": {"message", "type"}}`.
 | Status | `type` | When |
 |---|---|---|
 | 400 | `invalid_request_error` | bad JSON, bad `size`/`mode`, oversized upload |
-| 400 | `unsupported_parameter` | the adapter cannot honour a parameter and you asked for strict |
+| 400 | `unsupported_parameter` | the provider doesn't support a parameter, and `unsupported_parameters` is `"error"` |
 | 400 | `media_task_not_supported` | the provider does not serve that model or task — for fal, its catalog says the endpoint makes other media |
-| 400 | `media_generation_failed` | upstream rejected on content policy or invalid input |
-| 401 | — | missing or revoked key |
+| 400 | `media_generation_failed` | the provider refused the content or the input |
+| 401 | `invalid_request_error` | missing, expired or revoked key |
 | 403 | `invalid_request_error` | the key's allow-list does not include this model |
 | 404 | `not_found` | no such record for this key |
-| 429 | `rate_limit_error` | provider rate window exhausted (`Retry-After` set) |
+| 413 | `invalid_request_error` | the request body is too large |
+| 429 | `invalid_request_error` | OctoHub's own limit: the rate windows of every provider are used up (`Retry-After` set), or the key owner's concurrency limit is reached |
+| 429 | `rate_limit_error` | the provider's rate limit (`Retry-After` set if the provider sent one) |
+| 4xx | `upstream_error` | another 4xx from the provider, with its status |
 | 500 | `configuration_error` | the provider's API key is missing from the server environment |
-| 502 | `upstream_auth_error`, `upstream_insufficient_credits`, `upstream_error` | upstream refused or misbehaved |
+| 502 | `upstream_auth_error`, `upstream_insufficient_credits`, `upstream_error`, `media_generation_failed` | the provider refused the server's key, the server's account there has no credits left, or the provider failed or did not answer within `submit_timeout_secs` |
+| 503 | `invalid_request_error` | no provider slot came free in time |
 
 ---
 
 ## Discovery
 
-`GET /v1/media/models` reports what each configured candidate accepts, including
-the adapter's own `provider_options` JSON Schema and the reference price:
+`GET /v1/media/models` shows what each configured model accepts, with the JSON
+Schema for its `provider_options` and the reference price:
 
 ```jsonc
 { "object": "list", "data": [ {
@@ -362,6 +370,6 @@ the adapter's own `provider_options` JSON Schema and the reference price:
 } ] }
 ```
 
-Many capability fields read `unknown` — the adapters genuinely cannot know every
-endpoint's schema. That is why `provider_options` exists and why
-`unsupported_parameters` is yours to choose per request.
+Many capability fields say `unknown`, because the providers don't publish what every
+endpoint accepts. Look up the parameters in the provider's docs and send them in
+`provider_options`.

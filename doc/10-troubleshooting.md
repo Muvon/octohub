@@ -1,18 +1,19 @@
 # 10 — Troubleshooting
 
-Symptom-driven. Every entry here is grounded in a specific code path.
+Find your symptom or error message below; each entry says what causes it and how to
+fix it.
 
 ## Startup
 
 ### Server starts but logs `WARN Master API key is empty`
 
-`src/main.rs:64` fires this when `[server].api_key` is empty. The server
-keeps running, but **every admin endpoint returns 401**.
+There is no master key. The server keeps running, but **every admin endpoint
+returns 401**.
 
-Fix: set `[server].api_key` in `octohub.toml` and restart. If you're
-already setting it, the config file you're pointing at is not the one
-the server is reading. Check the path passed to `-c` and the
-`OCTOHUB_*` env overrides documented in
+Fix: set `[server].api_key` in `octohub.toml` or the `OCTOHUB_MASTER_KEY`
+environment variable, and restart. If the key is already in the file, the server
+is reading another file or none: it loads a config only if you pass it with
+`-c octohub.toml`. Also check the `OCTOHUB_*` env overrides documented in
 [03 — Configuration](./03-configuration.md#environment-variables).
 
 ### Bind fails / "Address already in use"
@@ -52,38 +53,31 @@ If that fails, fix the directory before starting the server.
   wrong.
 - The database `octohub` doesn't exist. OctoHub creates tables but
   assumes the database itself is there.
-- TLS: the storage layer doesn't pass `sslmode` / `sslrootcert`. If
-  your server requires TLS, you may need to use a local-only
-  connection or open a tunnel.
+- TLS: OctoHub connects to PostgreSQL without TLS, whatever `sslmode` says. If
+  your server requires TLS, use a local connection or open a tunnel.
 
 The startup line includes `db="mysql"` or `db="postgres"` — if you see
-`db="sqlite"` you loaded the wrong config.
+`db="sqlite"` the server is not using the config you expect.
 
 ## Auth
 
 ### `401 Missing API key` on a client call
 
-The `Authorization` header is missing. Most HTTP clients (curl, axios,
-requests, the OpenAI Python SDK) accept a callable credential and add
-the header for you; check that the call site is actually using the
-client key, not the master key, and that the key is being passed to
-the SDK.
+The `Authorization` header is missing or doesn't start with `Bearer ` (with the
+space). Check that your code passes the client key to the SDK or HTTP client.
 
-### `401 Invalid or revoked API key`
+### `401 Invalid, expired or revoked API key`
 
 Three common causes:
 
-1. The key was revoked via the admin API. List keys to confirm:
+1. The key was revoked or has expired. List the keys to check:
    ```bash
    curl -s http://127.0.0.1:8080/v1/admin/keys \
-     -H "Authorization: Bearer $MASTER" | jq '.data[] | {id, name, status}'
+     -H "Authorization: Bearer $MASTER" | jq '.data[] | {id, name, status, expires_at}'
    ```
-2. The `Authorization` header is missing the `Bearer ` prefix. The
-   validator at `src/auth.rs:16` requires the literal string `Bearer `
-   with a trailing space.
-3. The key was typed wrong. Re-issue by revoking and creating again;
-   remember the full key is only returned once at creation time
-   (`src/api/admin.rs:134`).
+2. You sent the master key. Client endpoints accept only client keys.
+3. The key was typed wrong. If you no longer have it, revoke it and create a new
+   one; OctoHub shows the full key only once, when you create it.
 
 ### `403 model 'X' is not permitted for this API key`
 
@@ -91,85 +85,75 @@ The key has an `allowed_models` list and the model name you sent isn't
 in it. The match is **case-sensitive and exact** against the `model`
 field as-sent.
 
-Fix: either remove the allow-list on the key, or add the model name
-you're sending (including the alias or the `provider:model` form,
-whichever you're using):
+Fix: send a model name that is in the list, or change the list. The key stays the
+same. The new list replaces the old one, so include every name the client sends,
+as an alias or as `provider:model`; `null` allows all models:
 
 ```bash
-curl -sX POST http://127.0.0.1:8080/v1/admin/keys/$ID/revoke   # if you want to recreate
-# OR just send a model name that IS in the list
+curl -sX POST http://127.0.0.1:8080/v1/admin/keys/$ID/models \
+  -H "Authorization: Bearer $MASTER" \
+  -d '{"allowed_models": ["minimax-m2.7", "voyage"]}'
 ```
-
-This 403 path is special-cased at `src/api/handler.rs:239` — it's
-distinct from the 400/500 paths for other engine errors.
 
 ### Admin endpoints all return 401
 
-`[server].api_key` is empty in the loaded config. Confirm with the
-startup line — `admin_auth=true` means it's set, `admin_auth=false`
-means it's empty.
+Either the server has no master key, or you're sending a different one. The startup
+line tells you which: `admin_auth=false` means the server has none,
+`admin_auth=true` means it has one. If `OCTOHUB_MASTER_KEY` is set, it replaces
+the key in the config file.
 
 ## Models and resolution
 
 ### `400 Failed to resolve model 'X'`
 
-The `model` field in your request is not in `[models]` (for
-`/v1/completions`) or `[embedding_models]` (for `/v1/embeddings`),
-**and** doesn't contain a colon (so the alias-bypass path doesn't
-trigger).
+The `model` in your request is not an alias in `[models]`, and it is not a
+`provider:model` name either. For `/v1/embeddings` the message says
+`Failed to resolve embedding model 'X'`, and the table is `[embedding_models]`.
 
 Fix: add an alias in the right table, or change your client to send a
 `provider:model` string directly.
 
-### `400 model 'X' is not found in config`
+### `400 Provider 'X' not available`
 
-Same as above, distinct error message. This comes from
-`src/proxy/engine.rs` — different code path, same fix.
-
-### `400 model 'Y' is not available for provider 'X'`
-
-The provider string in your config doesn't match what octolib
-recognizes. Most common cause: typo, or a provider name that requires
-a feature flag in octolib. Check that the provider is in the list at
+OctoHub doesn't know the provider name before the colon. Most often it is a typo.
+Check the name against the list at
 [09 — Providers](./09-providers.md).
 
 ## Upstream calls
 
-### `500 Provider 'X' chat_completion failed: …`
+### `Provider 'X' chat_completion failed: …`
 
-The proxy reached the provider, the provider returned an error. Common
-shapes:
+The call to the provider failed. The provider's own error is at the end of the
+message. A 4xx from the provider keeps its status; any other failure comes back as
+500. Common cases:
 
-- **`401 Unauthorized`** — the provider's API key is wrong, missing, or
-  revoked. OctoHub doesn't manage provider credentials; they're read by
-  octolib from the environment (`OPENAI_API_KEY`,
-  `ANTHROPIC_API_KEY`, etc.). Check `env | grep -i api_key`.
-- **`429 Too Many Requests`** — you hit the provider's rate limit.
+- **`500`, `… API key not found in environment variable …`** — the server has no
+  key for this provider. OctoHub reads provider keys from its own environment
+  (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, etc.), so set it where the server runs
+  and restart.
+- **`401`** — the provider rejected its key: it is wrong or revoked. Your OctoHub
+  client key is fine.
+- **`429`** — you hit the provider's rate limit.
   Add a `[providers.<name>].concurrency` cap to smooth bursts, or back
   off client-side.
-- **`5xx` from the provider** — provider outage. The full anyhow chain
-  is returned to the client via `{:#}` formatting at
-  `src/api/handler.rs:263`, so the actual provider error body is in
-  the response.
+- **`500` with a `5xx` from the provider in the text** — provider outage.
 
-The full chain (`Caused by: …` lines for each wrap layer) is the
-diagnostic. If the response is just the outer wrap, you're looking at
-an old build — re-check the `classify_engine_error` logic at
-`src/api/handler.rs:233`.
+With `expose_upstream_errors = false`, clients get only a general sentence. The
+provider's text is then in the server log; find it by the `X-Request-Id`.
 
-### Client request hangs forever (no error, no response)
+### Client request hangs, then fails with 503 or 504
 
-Almost always a per-provider concurrency limit. The HTTP request is
-sitting waiting for a permit on the provider's semaphore
-(`src/proxy/limiter.rs:49`).
+With 503, the provider's `concurrency` limit was reached and no slot came free
+within `provider_queue_timeout_secs` (60 by default). With 504, the provider did
+not answer within `upstream_timeout_secs` (360 by default).
 
 What to check:
 
 1. Is `[providers.<name>]` set with a `concurrency` cap? Check the
-   startup line — `providers="ollama:4,openai:32"` if so.
+   startup line: `providers=ollama:4,openai:32` lists the caps.
 2. Are upstream calls actually completing? Hit the provider directly
    and confirm.
-3. Is there a stuck long-running call holding a permit? Check
+3. Are long calls taking up all the slots? Check
    `octohub_provider_in_flight` on the metrics endpoint.
 
 Fixes:
@@ -178,39 +162,33 @@ Fixes:
 - Increase `provider_queue_timeout_secs` if queued requests should wait longer.
 - Increase `upstream_timeout_secs` only when legitimate provider operations
   need more than the default six minutes.
-- Restart the server to clear any in-process state.
 
 ### Metrics endpoint unreachable (connection refused)
 
-The metrics listener (`src/metrics.rs:112`) is independent. If it
-fails to bind, a warning is logged at `src/metrics.rs:117` and the
-listener is **silently disabled** — the main API keeps running, so a
-scrape just gets connection refused (there is no 503; the port simply
-isn't listening).
+If OctoHub can't open the metrics port, it logs `metrics endpoint bind failed` and
+keeps serving the API without metrics.
 
-Check `[metrics].bind` isn't already in use. The startup line
-`metrics endpoint listening bind=…` confirms the bind succeeded.
+Look for that warning, and check that nothing else uses the `[metrics].bind`
+address. Don't rely on the line `metrics endpoint listening bind=…`: OctoHub
+prints it even when opening the port failed. Also check `[metrics].enabled`; and
+remember that the default `127.0.0.1:9090` can't be reached from another machine.
 
 ## Storage
 
 ### Schema drift after upgrade
 
-OctoHub adds columns additively (`ensure_column` calls in the storage
-files). For **minor** upgrades this happens automatically on first
-connect. For **major** schema breaks, you would have seen a release
-note.
+A new version adds the tables and columns it needs when it first connects. You
+don't have to run anything.
 
-If you suspect drift, restart the server and watch the startup logs
-for migration errors. The schema definitions are in
-`src/storage/sqlite.rs:27` (and the equivalent lines in
-`src/storage/mysql.rs`, `src/storage/postgres.rs`).
+If you think a column is missing, restart the server and watch the startup logs
+for database errors. The schema is in `src/storage/sqlite.rs`,
+`src/storage/mysql.rs`, and `src/storage/postgres.rs`.
 
 ### Query is slow
 
-Most likely cause: the `completions` and `embeddings` tables grow
-unbounded. There is **no built-in retention** — you set the policy.
-
-Operational options:
+Most likely the tables have grown large. OctoHub stores every successful call in
+`completions`, `embeddings`, `evaluations`, and `media` and **never deletes old
+rows**. Your options:
 
 - A periodic `DELETE FROM completions WHERE created_at < ?` job
   (whatever cutoff you want).
@@ -218,9 +196,10 @@ Operational options:
 - A separate metrics-only store: copy the counts you need to a
   long-term store and prune the source.
 
-If you need guidance on a specific backend, the storage trait
-(`src/storage/mod.rs`) is a stable abstraction — you can plug in
-your own backend without modifying the rest of the codebase.
+Two things to know before you delete: usage reports no longer count the deleted
+rows, and a conversation can't be continued from a deleted completion. OctoHub then
+ignores the `previous_completion_id` and the model sees only the new input. If an
+earlier turn is missing, the request fails.
 
 ### MySQL `Incorrect datetime value` on insert
 
@@ -234,24 +213,22 @@ type. Revert it, or drop and re-init the schema (will lose data).
 
 Either:
 
-- The log format is `pretty` and the span field collapsed into a
-  compact form (still present, just abbreviated).
-- The log level is `warn` or above — span fields are attached to the
-  span, not the log event. Use `RUST_LOG=info` or
+- The line isn't about a request. Startup and background lines have no `req_id`.
+- The log level is `warn` or above. The request fields belong to the `info` level,
+  so they are missing on warnings and errors too. Use `RUST_LOG=info` or
   `[logging].level = "info"`.
 
 ### Metrics endpoint returns 404 for everything except `/metrics`
 
-Correct — the metrics listener only serves `/metrics` and 404s on
-anything else (`src/metrics.rs:144`). It does not proxy to the main
-API. If you want a single port for everything, put both behind the
+That is correct: the metrics port serves only `/metrics`. The API is on the main
+port. If you want a single port for everything, put both behind the
 same reverse proxy.
 
 ### `octohub_provider_permits_available` is missing for a provider
 
 The provider isn't in `[providers.<name>]` with a positive
-`concurrency`. Unconfigured providers are absent from the gauge loop
-(`src/metrics.rs:168`). To get metrics, add the section:
+`concurrency`. OctoHub reports free slots only for providers with a limit. To get
+the metric, set one:
 
 ```toml
 [providers.openai]
@@ -261,39 +238,28 @@ concurrency = 30
 ### Prometheus scrape returns garbage / wrong format
 
 The endpoint returns `text/plain; version=0.0.4` — the Prometheus
-exposition format. If you're scraping with something that expects
-JSON, it'll fail. Use a real Prometheus client.
+text format. A tool that expects JSON can't read it.
 
 ## Logs are unreadable in production
 
 `format = "auto"` picks `pretty` only when stdout is a TTY. In a
-container, stdout is **not** a TTY, so you'll get JSON. That's the
-right call for log aggregation. If you want pretty output in a non-TTY
+container, stdout is **not** a TTY, so you'll get JSON, which log collectors
+expect. If you want pretty output in a non-TTY
 context (e.g. piped to `tee`, a log file, or journald), set
-`format = "pretty"` explicitly. ANSI color codes are auto-suppressed
-whenever stdout isn't a terminal (`src/logging.rs:18`), so the text stays
-clean regardless of format.
-
-The same applies inside a container: `format = "pretty"` (or
-`OCTOHUB_LOG_FORMAT=pretty`) gives you the compact human-readable layout,
-and because container stdout isn't a TTY the ANSI codes stay **off** — no
-escape sequences for your log shipper to strip.
+`format = "pretty"` or `OCTOHUB_LOG_FORMAT=pretty`. OctoHub writes ANSI color
+codes only to a terminal, so files and container logs stay clean in either format.
 
 ## Something's broken and it's not in this list
 
-The diagnostic flow:
-
 1. Grab the `X-Request-Id` from the failing response.
-2. Grep your server logs for `req_id=<id>`. You'll get the request
-   span and any error events.
-3. If the request never logged, it didn't reach the server —
-   networking, reverse proxy, or DNS.
-4. If it logged a 5xx, the error message in the response **is** the
-   full `anyhow` chain. Read it.
-5. If it logged a 4xx, it's your input. The 4xx message tells you
-   which one.
+2. Grep your server logs for that id. You'll get the lines for this request,
+   errors included.
+3. If there is no line, the request didn't reach the server: look at the network,
+   the reverse proxy, or DNS.
+4. For a 5xx, read the whole error message, in the response or in the log. The
+   cause is at the end.
+5. For a 4xx, the message says what is wrong: the request, a key, or a limit.
 
-For deeper issues, the route label + status from
-`octohub_requests_total` in your metrics tells you the request class.
-Histogram quantiles by route tell you whether the issue is latency
-(queued too long, slow upstream) or outright failures.
+If many requests are affected, look at the metrics. `octohub_requests_total` by
+`route` and `status` shows which calls fail, and
+`octohub_request_duration_seconds` by `route` shows which ones are slow.
