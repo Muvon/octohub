@@ -1,3 +1,4 @@
+use octolib::llm::account::{account_provider, account_providers};
 use std::collections::HashMap;
 use std::env;
 
@@ -753,15 +754,15 @@ impl Config {
 				if model.trim().is_empty() {
 					anyhow::bail!("[byok.models].{} entry '{}' has an empty model", alias, entry);
 				}
-				if crate::auth::byok_provider_label(provider).is_none() {
+				if account_provider(provider).is_none() {
 					anyhow::bail!(
-						"[byok.models].{} entry '{}' names provider '{}', which takes no owner key. Available: {}",
+						"[byok.models].{} entry '{}' names provider '{}', which owners cannot bring. Available: {}",
 						alias,
 						entry,
 						provider,
-						crate::auth::BYOK_PROVIDERS
+						account_providers()
 							.iter()
-							.map(|(id, _)| *id)
+							.map(|provider| provider.id)
 							.collect::<Vec<_>>()
 							.join(", ")
 					);
@@ -1301,7 +1302,7 @@ mod tests {
 			("retired = []", "empty provider list"),
 			(r#"retired = ["claude-opus-5"]"#, "provider:model"),
 			(r#"retired = ["anthropic:"]"#, "empty model"),
-			(r#"retired = ["cloudflare:@cf/model"]"#, "takes no owner key"),
+			(r#"retired = ["local:model"]"#, "owners cannot bring"),
 			(r#"embed = ["openai:gpt-5"]"#, "collides"),
 		] {
 			let error = byok_config(&format!("[byok.models]\n{entry}"))

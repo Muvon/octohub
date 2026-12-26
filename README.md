@@ -162,7 +162,7 @@ admin endpoints are disabled and OctoHub logs a warning at startup. Client
 endpoints require a client key either way.
 
 An owner (the customer or team your client keys belong to) can bring their own
-provider keys (BYOK). You store them through the
+provider keys, plan keys or ChatGPT sign-in (BYOK). You store them through the
 [credential admin API](doc/06-api-admin.md#owner-provider-credentials-byok).
 First set `OCTOHUB_CREDENTIALS_KEY` to base64 of 32 random bytes: it encrypts the
 stored keys in all three databases. When an owner has a key for one of the

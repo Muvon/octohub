@@ -1,9 +1,14 @@
 use anyhow::{bail, Result};
 use serde::Serialize;
+use std::collections::BTreeMap;
 
 #[derive(Clone, Serialize)]
 pub struct Credential {
 	pub provider: String,
+	/// How the owner reaches the provider: an access method id from octolib.
+	pub method: String,
+	/// What the method needs beside its secret, such as a region.
+	pub fields: BTreeMap<String, String>,
 	#[serde(skip)]
 	pub secret: String,
 	pub key_hint: String,
@@ -23,8 +28,16 @@ pub struct CredentialError {
 pub enum CredentialChange {
 	Put {
 		provider: String,
+		method: String,
+		fields: BTreeMap<String, String>,
 		secret: String,
 		key_hint: String,
+	},
+	/// Store the new tokens of a sign-in in place of the ones they were made from.
+	Renew {
+		provider: String,
+		previous: String,
+		secret: String,
 	},
 	Delete(String),
 	Clear,
@@ -56,16 +69,22 @@ pub fn apply_change(rows: &mut Vec<Credential>, change: CredentialChange) -> Res
 	match change {
 		CredentialChange::Put {
 			provider,
+			method,
+			fields,
 			secret,
 			key_hint,
 		} => {
 			if let Some(row) = rows.iter_mut().find(|r| r.provider == provider) {
+				row.method = method;
+				row.fields = fields;
 				row.secret = secret;
 				row.key_hint = key_hint;
 				row.last_error = None;
 			} else {
 				rows.push(Credential {
 					provider,
+					method,
+					fields,
 					secret,
 					key_hint,
 					position: rows.len() as i64,
@@ -73,6 +92,16 @@ pub fn apply_change(rows: &mut Vec<Credential>, change: CredentialChange) -> Res
 					last_used_at: None,
 					last_error: None,
 				});
+			}
+		}
+		CredentialChange::Renew {
+			provider,
+			previous,
+			secret,
+		} => {
+			// The owner may have signed in again or removed the login meanwhile; theirs wins.
+			if let Some(row) = rows.iter_mut().find(|r| r.provider == provider && r.secret == previous) {
+				row.secret = secret;
 			}
 		}
 		CredentialChange::Delete(provider) => {
@@ -118,6 +147,18 @@ pub fn apply_change(rows: &mut Vec<Credential>, change: CredentialChange) -> Res
 		row.position = position as i64;
 	}
 	Ok(())
+}
+
+/// The `fields` column: JSON, or NULL when the method has none.
+pub fn encode_fields(fields: &BTreeMap<String, String>) -> Result<Option<String>> {
+	if fields.is_empty() {
+		return Ok(None);
+	}
+	Ok(Some(serde_json::to_string(fields)?))
+}
+
+pub fn decode_fields(column: Option<String>) -> Result<BTreeMap<String, String>> {
+	column.map_or_else(|| Ok(BTreeMap::new()), |json| Ok(serde_json::from_str(&json)?))
 }
 
 pub fn decode_error(at: Option<i64>, status: Option<i64>, message: Option<String>) -> Result<Option<CredentialError>> {

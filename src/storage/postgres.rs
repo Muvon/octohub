@@ -1,4 +1,4 @@
-use super::credentials::{apply_change, decode_error, Credential, CredentialChange};
+use super::credentials::{apply_change, decode_error, decode_fields, encode_fields, Credential, CredentialChange};
 use super::{
 	decode_auto_map, encode_allowed_models, encode_auto_map, encode_json_column, generate_api_key, make_key_hint,
 	now_unix, ApiKey, ChainLink, ListFilter, Storage, StoredCompletion, StoredEmbedding, StoredEvaluation, StoredMedia,
@@ -129,6 +129,9 @@ impl PostgresStorage {
                 last_error_message TEXT,
                 PRIMARY KEY (owner, provider)
             );
+            -- A row from before access methods holds a plain API key.
+            ALTER TABLE owner_credentials ADD COLUMN IF NOT EXISTS method TEXT NOT NULL DEFAULT 'api';
+            ALTER TABLE owner_credentials ADD COLUMN IF NOT EXISTS fields TEXT;
 
             CREATE TABLE IF NOT EXISTS owner_auto_models (
                 owner TEXT PRIMARY KEY,
@@ -296,7 +299,7 @@ fn read_credentials(client: &mut impl postgres::GenericClient, owner: &str) -> R
 	client
 		.query(
 			"SELECT provider, secret, key_hint, position, created_at, last_used_at,
-         last_error_at, last_error_status, last_error_message
+         last_error_at, last_error_status, last_error_message, method, fields
          FROM owner_credentials WHERE owner = $1 ORDER BY position",
 			&[&owner],
 		)?
@@ -310,9 +313,28 @@ fn read_credentials(client: &mut impl postgres::GenericClient, owner: &str) -> R
 				created_at: row.try_get(4)?,
 				last_used_at: row.try_get(5)?,
 				last_error: decode_error(row.try_get(6)?, row.try_get(7)?, row.try_get(8)?)?,
+				method: row.try_get(9)?,
+				fields: decode_fields(row.try_get(10)?)?,
 			})
 		})
 		.collect()
+}
+
+struct RenewalLock {
+	client: r2d2::PooledConnection<PostgresConnectionManager<NoTls>>,
+	owner: String,
+}
+
+impl Drop for RenewalLock {
+	fn drop(&mut self) {
+		let released = self.client.execute(
+			"SELECT pg_advisory_unlock(hashtextextended('octohub:renew:' || $1, 0))",
+			&[&self.owner],
+		);
+		if released.is_err() {
+			tracing::warn!("Releasing a session renewal lock failed; it ends with its connection");
+		}
+	}
 }
 
 impl Storage for PostgresStorage {
@@ -326,6 +348,17 @@ impl Storage for PostgresStorage {
 	fn owner_credentials(&self, owner: &str) -> Result<Vec<Credential>> {
 		read_credentials(&mut *self.pool.get()?, owner)
 	}
+	fn lock_session_renewal(&self, owner: &str) -> Result<Box<dyn Send>> {
+		let mut client = self.pool.get()?;
+		client.execute(
+			"SELECT pg_advisory_lock(hashtextextended('octohub:renew:' || $1, 0))",
+			&[&owner],
+		)?;
+		Ok(Box::new(RenewalLock {
+			client,
+			owner: owner.to_owned(),
+		}))
+	}
 	fn update_credentials(&self, owner: &str, change: CredentialChange) -> Result<Vec<Credential>> {
 		let mut client = self.pool.get()?;
 		let mut tx = client.transaction()?;
@@ -337,8 +370,8 @@ impl Storage for PostgresStorage {
 		for row in &rows {
 			tx.execute(
 				"INSERT INTO owner_credentials (owner, provider, secret, key_hint, position, created_at,
-                 last_used_at, last_error_at, last_error_status, last_error_message)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+                 last_used_at, last_error_at, last_error_status, last_error_message, method, fields)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
 				&[
 					&owner,
 					&row.provider,
@@ -350,6 +383,8 @@ impl Storage for PostgresStorage {
 					&row.last_error.as_ref().map(|e| e.at),
 					&row.last_error.as_ref().map(|e| i64::from(e.status)),
 					&row.last_error.as_ref().map(|e| &e.message),
+					&row.method,
+					&encode_fields(&row.fields)?,
 				],
 			)?;
 		}

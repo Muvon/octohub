@@ -1,4 +1,4 @@
-use super::credentials::{apply_change, decode_error, Credential, CredentialChange};
+use super::credentials::{apply_change, decode_error, decode_fields, encode_fields, Credential, CredentialChange};
 use super::{
 	decode_allowed_models, decode_auto_map, decode_chain_json, decode_json_column, encode_allowed_models,
 	encode_auto_map, encode_json_column, generate_api_key, make_key_hint, now_unix, ApiKey, ChainLink, ListFilter,
@@ -14,6 +14,9 @@ use std::collections::HashMap;
 /// 1000). Far above any chain a context window holds between compressions;
 /// a chain past it is a bug worth an error, not a silent cut.
 const CHAIN_MAX_DEPTH: u32 = 1_000_000;
+
+/// Longer than octolib waits for the token request made under the lock.
+const RENEWAL_LOCK_TIMEOUT_SECS: u32 = 30;
 
 /// MySQL-backed storage implementation
 pub struct MysqlStorage {
@@ -163,6 +166,14 @@ impl MysqlStorage {
                 PRIMARY KEY (owner, provider)
             )",
 		)?;
+		// A row from before access methods holds a plain API key.
+		ensure_column(
+			&mut conn,
+			"owner_credentials",
+			"method",
+			"VARCHAR(32) NOT NULL DEFAULT 'api'",
+		)?;
+		ensure_column(&mut conn, "owner_credentials", "fields", "TEXT")?;
 		Ok(())
 	}
 }
@@ -341,12 +352,12 @@ fn effective_limit(limit: u32) -> u32 {
 fn read_credentials(conn: &mut impl Queryable, owner: &str) -> Result<Vec<Credential>> {
 	let rows: Vec<mysql::Row> = conn.exec(
 		"SELECT provider, secret, key_hint, position, created_at, last_used_at,
-                last_error_at, last_error_status, last_error_message FROM owner_credentials WHERE owner = ? ORDER BY position",
+                last_error_at, last_error_status, last_error_message, method, fields FROM owner_credentials WHERE owner = ? ORDER BY position",
 		(owner,),
 	)?;
 	rows.into_iter()
 		.map(|row| {
-			let (provider, secret, key_hint, position, created_at, last_used_at, at, status, message) =
+			let (provider, secret, key_hint, position, created_at, last_used_at, at, status, message, method, fields) =
 				mysql::from_row_opt(row).map_err(|_| anyhow::anyhow!("Invalid owner credential row"))?;
 			let message: Option<String> = message;
 			let message = message.map(|message| serde_json::from_str(&message)).transpose()?;
@@ -358,6 +369,8 @@ fn read_credentials(conn: &mut impl Queryable, owner: &str) -> Result<Vec<Creden
 				created_at,
 				last_used_at,
 				last_error: decode_error(at, status, message)?,
+				method,
+				fields: decode_fields(fields)?,
 			})
 		})
 		.collect()
@@ -380,8 +393,8 @@ fn rewrite_credentials(conn: &mut mysql::PooledConn, owner: &str, change: Creden
 			.transpose()?;
 		tx.exec_drop(
 			"INSERT INTO owner_credentials (owner, provider, secret, key_hint, position, created_at,
-                 last_used_at, last_error_at, last_error_status, last_error_message)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 last_used_at, last_error_at, last_error_status, last_error_message, method, fields)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 			(
 				owner,
 				&row.provider,
@@ -393,11 +406,29 @@ fn rewrite_credentials(conn: &mut mysql::PooledConn, owner: &str, change: Creden
 				row.last_error.as_ref().map(|e| e.at),
 				row.last_error.as_ref().map(|e| i64::from(e.status)),
 				message,
+				&row.method,
+				encode_fields(&row.fields)?,
 			),
 		)?;
 	}
 	tx.commit()?;
 	Ok(rows)
+}
+
+struct RenewalLock {
+	conn: mysql::PooledConn,
+	owner: String,
+}
+
+impl Drop for RenewalLock {
+	fn drop(&mut self) {
+		let released = self
+			.conn
+			.exec_drop("SELECT RELEASE_LOCK(CONCAT('octohub:renew:', SHA1(?)))", (&self.owner,));
+		if released.is_err() {
+			tracing::warn!("Releasing a session renewal lock failed; it ends with its connection");
+		}
+	}
 }
 
 impl Storage for MysqlStorage {
@@ -408,6 +439,18 @@ impl Storage for MysqlStorage {
 	}
 	fn owner_credentials(&self, owner: &str) -> Result<Vec<Credential>> {
 		read_credentials(&mut self.pool.get_conn()?, owner)
+	}
+	fn lock_session_renewal(&self, owner: &str) -> Result<Box<dyn Send>> {
+		let mut conn = self.pool.get_conn()?;
+		let locked: Option<i64> = conn.exec_first(
+			"SELECT GET_LOCK(CONCAT('octohub:renew:', SHA1(?)), ?)",
+			(owner, RENEWAL_LOCK_TIMEOUT_SECS),
+		)?;
+		anyhow::ensure!(locked == Some(1), "Timed out waiting for the session renewal lock");
+		Ok(Box::new(RenewalLock {
+			conn,
+			owner: owner.to_owned(),
+		}))
 	}
 	fn update_credentials(&self, owner: &str, change: CredentialChange) -> Result<Vec<Credential>> {
 		// MyRocks (the deployment's engine) rejects SERIALIZABLE and the gap lock a

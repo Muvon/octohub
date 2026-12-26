@@ -295,7 +295,8 @@ aliases: one without its own entry keeps rotating.
 
 Providers live in **octolib**, not in OctoHub. Add yours there (in
 `ProviderFactory::create_provider`), bump the octolib version in `Cargo.toml`,
-and rebuild. OctoHub needs no other change.
+and rebuild. OctoHub needs no other change. To let owners bring it as well, list it in
+octolib's `src/llm/account.rs`.
 
 Configuration that the new provider needs (API keys, base URLs, etc.)
 comes from the environment, not from `octohub.toml`. The config file covers only

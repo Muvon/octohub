@@ -207,8 +207,8 @@ extend_models = true   # default
   provider under that exact name.
 
 Without a `[byok]` table, owners' keys use the `[models]` lanes. The file fails to
-load when an entry is empty or malformed, names a provider that takes no owner
-key, or reuses an embedding, media or evaluation alias.
+load when an entry is empty or malformed, names a provider that
+[owners cannot bring](./06-api-admin.md#providers-and-access-methods), or reuses an embedding, media or evaluation alias.
 
 ### Examples
 

@@ -25,6 +25,8 @@ Source: [`src/api/admin.rs`](../src/api/admin.rs).
 | `POST`   | `/v1/admin/keys/:id/owner`        | `handle_update_key_owner` | [Set the key's owner and its concurrency limit](../API.md#post-v1adminkeysidowner) |
 | `GET`, `PUT` | `/v1/admin/owners/:owner/auto` | `handle_get_owner_auto`, `handle_set_owner_auto` | [Which models `auto` picks for this owner](../API.md#get-v1adminownersownerauto) |
 | `GET`, `PUT`, `DELETE` | `/v1/admin/owners/:owner/credentials` | `handle_credentials` | [Owners' own provider keys](#owner-provider-credentials-byok) |
+| `POST`, `PUT` | `/v1/admin/owners/:owner/credentials/:provider/sign-in` | `handle_sign_in` | [Sign an owner in with ChatGPT](#sign-in-instead-of-a-key) |
+| `GET`    | `/v1/admin/providers`             | `handle_account_providers` | [What owners can bring](#providers-and-access-methods) |
 | `GET`    | `/v1/admin/status`                | `handle_status`          | [Health of each model, from real traffic](../API.md#get-v1adminstatus) |
 | `GET`    | `/v1/admin/usage`                 | `handle_usage`           | Aggregated usage by time bucket |
 | `GET`    | `/v1/admin/completions`           | `handle_list_completions`| Raw completion history |
@@ -362,8 +364,9 @@ price, and the `octohub_media_cost_unknown_total` metric counts them.
 
 ## Owner provider credentials (BYOK)
 
-With these routes an owner's chat requests run on the owner's own provider keys
-("bring your own key", BYOK) instead of yours. The routes need the master key. A
+With these routes an owner's chat requests run on the owner's own provider account
+("bring your own key", BYOK) instead of yours: an API key, the key of a coding or
+token plan, or a ChatGPT sign-in. The routes need the master key. A
 stored key belongs to the `owner` name on client API keys, and all client keys
 with that owner use it. OctoHub knows nothing about subscription plans: if only
 paid accounts may bring keys, your own backend has to check that before it stores
@@ -377,7 +380,7 @@ after authentication. Invalid admin authentication returns **401**.
 | Method | Path | Request | Success |
 |---|---|---|---|
 | `GET` | `/v1/admin/owners/:owner/credentials` | — | `200 {"owner":"…","credentials":[…]}` ordered by position |
-| `PUT` | `/v1/admin/owners/:owner/credentials/:provider` | `{"key":"…"}` | `200` credential object below |
+| `PUT` | `/v1/admin/owners/:owner/credentials/:provider` | `{"key":"…"}`, optionally `"method"` and `"fields"` | `200` credential object below |
 | `DELETE` | `/v1/admin/owners/:owner/credentials/:provider` | — | `200 {"owner":"…","status":"updated"}`; absent credential: `404` |
 | `PUT` | `/v1/admin/owners/:owner/credentials` | `{"order":["zai","ollama"]}` | `200 {"owner":"…","status":"updated"}` |
 | `DELETE` | `/v1/admin/owners/:owner/credentials` | — | `200 {"owner":"…","status":"updated"}`; idempotent |
@@ -387,6 +390,8 @@ Credential object (timestamps are Unix seconds):
 ```json
 {
   "provider": "zai",
+  "method": "coding-plan",
+  "fields": {},
   "key_hint": "...xY9z",
   "position": 0,
   "created_at": 1792600000,
@@ -398,7 +403,8 @@ Credential object (timestamps are Unix seconds):
 On failure, `last_error` is `{"at":1792600010,"status":401,"message":"…"}`.
 The message is redacted and limited to 300 characters. No response contains the
 key or its ciphertext. For a key of four or fewer characters the hint is just
-`...`, so it doesn't give the whole key away.
+`...`, so it doesn't give the whole key away. For a ChatGPT sign-in or a Google
+service account the hint is the account's email address.
 
 A new provider goes to the end of the list. Replacing a key keeps its position
 and creation time and clears `last_error`. A successful call updates
@@ -407,16 +413,70 @@ fails. After a delete, positions are renumbered to `0..n-1`. A call that finishe
 after you replaced or deleted its key changes neither the new key's record nor
 brings the deleted one back.
 
-Supported provider IDs: `openai`, `anthropic`, `google-studio`, `openrouter`,
-`ollama`, `together`, `deepseek`, `zai`, `moonshot`, `alibaba`, `cerebras`,
-`groq`, `xai`, `minimax`, `xiaomi`, `meta`, `byteplus`, `fireworks`, `nvidia`,
-`featherless`, `hetzner`, `isoquant`, `tinker`, `reflection`, `webwright`,
-`opencode-zen`, `opencode-go`: every provider that needs only a pasted key.
-Unsupported provider PUT paths return **400** with `error.type = "unsupported_provider"`.
-An empty/whitespace-only key, malformed JSON, or an order that is not an exact
-permutation of the current provider set returns **400** with
+A provider that is not in the list below returns **400** with
+`error.type = "unsupported_provider"` on PUT. An empty or malformed key, an unknown
+method, a missing or malformed field, malformed JSON, or an order that is not an
+exact permutation of the current provider set returns **400** with
 `error.type = "invalid_request_error"`. Other storage failures return **500**
 in the same error envelope. PUT bodies reject unknown fields.
+
+### Providers and access methods
+
+`GET /v1/admin/providers` lists what an owner can bring. The list comes from octolib
+(`src/llm/account.rs`), so a new provider or plan needs only a new octolib version:
+
+```json
+{
+  "providers": [
+    {
+      "id": "zai",
+      "label": "Z.ai",
+      "methods": [
+        { "id": "api", "label": "API key", "secret": "api_key", "fields": [], "coding_tools_only": false },
+        { "id": "coding-plan", "label": "Coding Plan", "secret": "api_key", "fields": [], "coding_tools_only": false }
+      ]
+    }
+  ]
+}
+```
+
+- `method` in the PUT body is the `id` of one of these methods; without it the key
+  is a plain API key (`api`). A plan's key works on the plan's own endpoint only, and
+  octolib knows that endpoint. There is no way to pass a URL of your own.
+- `secret` says what `key` holds: `api_key`, or `service_account` for the JSON key
+  file of a Google Cloud service account. `chatgpt_login` takes no key: see the next
+  section.
+- `fields` lists what a method needs beside the key, such as Cloudflare's
+  `account_id`. Send the values as `"fields": {"account_id": "…"}`.
+- `coding_tools_only` marks a plan that its maker sells for coding tools and may
+  restrict for other use.
+
+A provider that runs on an owner's credential reads nothing from OctoHub's
+environment. Your own `ZAI_API_URL`, for example, does not change where an owner's
+Z.ai key goes.
+
+### Sign-in instead of a key
+
+ChatGPT plans have no key. The owner signs in on OpenAI's page, and OctoHub stores
+the session in place of a key:
+
+1. `POST /v1/admin/owners/:owner/credentials/chatgpt/sign-in` with
+   `{"app_name":"your app"}` returns `{"url":"…","state":"…"}`. The name is what
+   ChatGPT suggests for your app on its approval page. Keep `state` and send the
+   owner to `url`.
+2. After the approval the browser goes to an address that starts with
+   `http://127.0.0.1:47811/callback`. OpenAI accepts only such an address, and nothing
+   answers there, so the owner sees an error page and copies its address.
+3. `PUT` the same path with `{"state":"…","callback_url":"<that address>"}` returns the
+   stored credential. A wrong address, or a `state` that is older than 30 minutes or
+   belongs to another owner, returns **400**.
+
+`state` is encrypted and OctoHub keeps no copy, so any instance can finish the sign-in.
+
+OctoHub renews the session before it ends, one renewal at a time per owner, also
+across instances that share a MySQL or PostgreSQL database. When ChatGPT refuses to
+renew it, requests fail with 401 and `last_error` says that the owner has to sign in
+again.
 
 ### Routing and usage
 
@@ -447,7 +507,8 @@ After a 401, 403, 429, 5xx, upstream timeout, or transport failure, OctoHub trie
 the owner's next lane, whatever `server.failover_on_error` says. It tries each
 lane once, before the client gets any response, and never falls back to a platform
 key. When every lane has failed, the response has the last upstream status and
-says `Your <Label> key failed: <upstream message>`. Transport errors use 502; upstream
+says `Your <label> failed: <upstream message>`, for example `Your Z.ai Coding Plan key
+failed` or `Your ChatGPT sign-in failed`. Transport errors use 502; upstream
 timeouts use 504. A local provider queue timeout remains 503. Other upstream 4xx
 errors stop the request. Credential decryption failures fail the request without
 calling any lane.

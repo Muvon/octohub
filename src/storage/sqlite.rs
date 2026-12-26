@@ -1,4 +1,4 @@
-use super::credentials::{apply_change, decode_error, Credential, CredentialChange};
+use super::credentials::{apply_change, decode_error, decode_fields, encode_fields, Credential, CredentialChange};
 use super::{
 	decode_allowed_models, decode_auto_map, decode_chain_json, decode_json_column, encode_allowed_models,
 	encode_auto_map, encode_json_column, generate_api_key, make_key_hint, now_unix, ApiKey, ChainLink, ListFilter,
@@ -136,6 +136,9 @@ impl SqliteStorage {
 		ensure_column(&conn, "api_keys", "owner", "TEXT")?;
 		ensure_column(&conn, "api_keys", "expires_at", "INTEGER")?;
 		ensure_column(&conn, "api_keys", "owner_concurrency", "INTEGER")?;
+		// A row from before access methods holds a plain API key.
+		ensure_column(&conn, "owner_credentials", "method", "TEXT NOT NULL DEFAULT 'api'")?;
+		ensure_column(&conn, "owner_credentials", "fields", "TEXT")?;
 
 		Ok(Self { conn: Mutex::new(conn) })
 	}
@@ -261,7 +264,7 @@ fn build_time_and_key_filter(
 
 fn read_credentials(conn: &Connection, owner: &str) -> Result<Vec<Credential>> {
 	let mut stmt = conn.prepare("SELECT provider, secret, key_hint, position, created_at, last_used_at,
-                last_error_at, last_error_status, last_error_message FROM owner_credentials WHERE owner = ?1 ORDER BY position")?;
+                last_error_at, last_error_status, last_error_message, method, fields FROM owner_credentials WHERE owner = ?1 ORDER BY position")?;
 	let mut cursor = stmt.query([owner])?;
 	let mut rows = Vec::new();
 	while let Some(row) = cursor.next()? {
@@ -273,6 +276,8 @@ fn read_credentials(conn: &Connection, owner: &str) -> Result<Vec<Credential>> {
 			created_at: row.get(4)?,
 			last_used_at: row.get(5)?,
 			last_error: decode_error(row.get(6)?, row.get(7)?, row.get(8)?)?,
+			method: row.get(9)?,
+			fields: decode_fields(row.get(10)?)?,
 		});
 	}
 	Ok(rows)
@@ -292,6 +297,10 @@ impl Storage for SqliteStorage {
 		let conn = lock_conn(&self.conn)?;
 		read_credentials(&conn, owner)
 	}
+	fn lock_session_renewal(&self, _owner: &str) -> Result<Box<dyn Send>> {
+		// One process owns the file, and `auth::Credentials` takes its renewals one by one.
+		Ok(Box::new(()))
+	}
 	fn update_credentials(&self, owner: &str, change: CredentialChange) -> Result<Vec<Credential>> {
 		let mut conn = lock_conn(&self.conn)?;
 		let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -301,8 +310,8 @@ impl Storage for SqliteStorage {
 		for row in &rows {
 			tx.execute(
 				"INSERT INTO owner_credentials (owner, provider, secret, key_hint, position, created_at,
-                 last_used_at, last_error_at, last_error_status, last_error_message)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                 last_used_at, last_error_at, last_error_status, last_error_message, method, fields)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
 				rusqlite::params![
 					owner,
 					row.provider,
@@ -314,6 +323,8 @@ impl Storage for SqliteStorage {
 					row.last_error.as_ref().map(|e| e.at),
 					row.last_error.as_ref().map(|e| i64::from(e.status)),
 					row.last_error.as_ref().map(|e| &e.message),
+					row.method,
+					encode_fields(&row.fields)?,
 				],
 			)?;
 		}
@@ -1601,7 +1612,7 @@ mod credential_tests {
 		let secret = "owner-private-key-xY9z";
 		for provider in ["zai", "ollama", "openai"] {
 			storage
-				.update_credentials("a", credentials.put("a", provider, secret).unwrap())
+				.update_credentials("a", credentials.put_key("a", provider, secret))
 				.unwrap();
 		}
 		assert!(storage.has_credentials().unwrap());
@@ -1613,11 +1624,12 @@ mod credential_tests {
 				.unwrap()
 				.load("a")
 				.unwrap()[0]
-				.key,
+				.account
+				.secret,
 			secret
 		);
 		let loaded = credentials.load("a").unwrap();
-		assert_eq!(loaded[0].key, secret);
+		assert_eq!(loaded[0].account.secret, secret);
 		assert_eq!(loaded[0].record.key_hint, "...xY9z");
 		assert!(credentials.load("b").unwrap().is_empty());
 		let encrypted: String = storage
@@ -1663,7 +1675,7 @@ mod credential_tests {
 			)
 			.unwrap();
 		storage
-			.update_credentials("a", credentials.put("a", "zai", secret).unwrap())
+			.update_credentials("a", credentials.put_key("a", "zai", secret))
 			.unwrap();
 		let rows = storage.owner_credentials("a").unwrap();
 		assert_eq!(rows[0].position, 0);
@@ -1746,10 +1758,10 @@ mod credential_tests {
 		let credentials = Credentials::new(storage.clone(), Some(&key)).unwrap();
 		for secret in ["x", "abcd", "🔑"] {
 			let rows = credentials
-				.update("a", credentials.put("a", "zai", secret).unwrap())
+				.update("a", credentials.put_key("a", "zai", secret))
 				.unwrap();
 			assert_eq!(rows[0].key_hint, "...");
-			assert_eq!(credentials.load("a").unwrap()[0].key, secret);
+			assert_eq!(credentials.load("a").unwrap()[0].account.secret, secret);
 		}
 	}
 
@@ -1759,7 +1771,7 @@ mod credential_tests {
 		let key = base64::engine::general_purpose::STANDARD.encode([7; 32]);
 		let credentials = Credentials::new(storage.clone(), Some(&key)).unwrap();
 		storage
-			.update_credentials("a", credentials.put("a", "zai", "secret-original").unwrap())
+			.update_credentials("a", credentials.put_key("a", "zai", "secret-original"))
 			.unwrap();
 		storage
 			.conn

@@ -4,7 +4,11 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::{Request, Response, StatusCode};
 
-use crate::auth::authenticate_admin;
+use anyhow::Context;
+use octolib::llm::account::{account_provider, account_providers, AccountCredential, SecretKind, API_KEY_METHOD};
+use std::collections::BTreeMap;
+
+use crate::auth::{authenticate_admin, Credentials};
 use crate::storage::{ListFilter, Storage, TimeBucket};
 
 type BoxBody = Full<Bytes>;
@@ -673,6 +677,133 @@ fn build_filter(params: &std::collections::HashMap<String, String>) -> ListFilte
 	}
 }
 
+fn api_key_method() -> String {
+	API_KEY_METHOD.to_owned()
+}
+
+fn credentials_disabled() -> Response<BoxBody> {
+	json_response(
+		StatusCode::SERVICE_UNAVAILABLE,
+		serde_json::json!({"error": {
+			"type": "credentials_disabled", "message": "Owner credentials are disabled: configure OCTOHUB_CREDENTIALS_KEY"
+		}}),
+	)
+}
+
+fn unsupported_provider() -> Response<BoxBody> {
+	json_response(
+		StatusCode::BAD_REQUEST,
+		serde_json::json!({"error": {
+			"type": "unsupported_provider", "message": "Unsupported BYOK provider"
+		}}),
+	)
+}
+
+/// GET /v1/admin/providers - What owners can bring, and how
+pub fn handle_account_providers<B>(req: Request<B>, master_key: &str) -> Response<BoxBody> {
+	if let Err(response) = check_admin(&req, master_key) {
+		return *response;
+	}
+	json_response(StatusCode::OK, serde_json::json!({"providers": account_providers()}))
+}
+
+/// POST starts the sign-in of an owner with a provider, PUT finishes it with the
+/// address the owner's browser ended up on.
+pub async fn handle_sign_in<B>(
+	req: Request<B>,
+	credentials: Arc<Credentials>,
+	master_key: &str,
+	owner: &str,
+	provider: &str,
+) -> Response<BoxBody>
+where
+	B: hyper::body::Body<Data = Bytes> + Send,
+{
+	#[derive(serde::Deserialize)]
+	#[serde(deny_unknown_fields)]
+	struct Start {
+		app_name: String,
+	}
+	#[derive(serde::Deserialize)]
+	#[serde(deny_unknown_fields)]
+	struct Finish {
+		state: String,
+		callback_url: String,
+	}
+
+	if let Err(response) = check_admin(&req, master_key) {
+		return *response;
+	}
+	if !credentials.enabled() {
+		return credentials_disabled();
+	}
+	let Some(method) = account_provider(provider).and_then(|provider| {
+		provider
+			.methods
+			.iter()
+			.find(|method| method.secret == SecretKind::ChatgptLogin)
+	}) else {
+		return unsupported_provider();
+	};
+	let start = req.method() == hyper::Method::POST;
+	let bytes = match req.collect().await {
+		Ok(body) => body.to_bytes(),
+		Err(_) => return error_response(StatusCode::BAD_REQUEST, "Failed to read sign-in request body"),
+	};
+	let (owner, provider) = (owner.to_owned(), provider.to_owned());
+
+	if start {
+		let Ok(Start { app_name }) = serde_json::from_slice(&bytes) else {
+			return error_response(StatusCode::BAD_REQUEST, "Expected JSON object with an app_name string");
+		};
+		return match database(move || credentials.begin_sign_in(&owner, &provider, &app_name)).await {
+			Ok((url, state)) => json_response(StatusCode::OK, serde_json::json!({"url": url, "state": state})),
+			Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "Failed to start the sign-in"),
+		};
+	}
+
+	let Ok(Finish { state, callback_url }) = serde_json::from_slice(&bytes) else {
+		return error_response(
+			StatusCode::BAD_REQUEST,
+			"Expected JSON object with state and callback_url strings",
+		);
+	};
+	let secret = match credentials
+		.finish_sign_in(&owner, &provider, &state, &callback_url)
+		.await
+	{
+		Ok(secret) => secret,
+		Err(error) => return error_response(StatusCode::BAD_REQUEST, &error.to_string()),
+	};
+	let stored = database(move || {
+		let change = credentials.put(
+			&owner,
+			AccountCredential {
+				provider: provider.clone(),
+				method: method.id.to_owned(),
+				secret,
+				fields: BTreeMap::new(),
+			},
+		)?;
+		let rows = credentials.update(&owner, change)?;
+		rows.into_iter()
+			.find(|row| row.provider == provider)
+			.context("upsert returns inserted provider")
+	})
+	.await;
+	match stored {
+		Ok(row) => json_response(StatusCode::OK, serde_json::json!(row)),
+		Err(error) => {
+			// Database driver errors may contain bound values; never log credential operations verbatim.
+			tracing::error!(class = %crate::storage::error_class(&error), "Storing a sign-in failed");
+			error_response(
+				StatusCode::INTERNAL_SERVER_ERROR,
+				"Owner credential storage operation failed",
+			)
+		}
+	}
+}
+
 pub async fn handle_credentials<B>(
 	req: Request<B>,
 	storage: Arc<dyn Storage>,
@@ -690,20 +821,10 @@ where
 		return *response;
 	}
 	if !credentials.enabled() {
-		return json_response(
-			StatusCode::SERVICE_UNAVAILABLE,
-			serde_json::json!({"error": {
-				"type": "credentials_disabled", "message": "Owner credentials are disabled: configure OCTOHUB_CREDENTIALS_KEY"
-			}}),
-		);
+		return credentials_disabled();
 	}
-	if req.method() == Method::PUT && provider.is_some_and(|p| crate::auth::byok_provider_label(p).is_none()) {
-		return json_response(
-			StatusCode::BAD_REQUEST,
-			serde_json::json!({"error": {
-				"type": "unsupported_provider", "message": "Unsupported BYOK provider"
-			}}),
-		);
+	if req.method() == Method::PUT && provider.is_some_and(|p| account_provider(p).is_none()) {
+		return unsupported_provider();
 	}
 	let method = req.method().clone();
 	let change = match (&method, provider) {
@@ -721,17 +842,36 @@ where
 					#[serde(deny_unknown_fields)]
 					struct Put {
 						key: String,
+						#[serde(default = "api_key_method")]
+						method: String,
+						#[serde(default)]
+						fields: BTreeMap<String, String>,
 					}
 					let input: Put = match serde_json::from_slice(&bytes) {
 						Ok(input) => input,
 						Err(_) => {
-							return error_response(StatusCode::BAD_REQUEST, "Expected JSON object with a key string")
+							return error_response(
+								StatusCode::BAD_REQUEST,
+								"Expected JSON object with a key string and optional method and fields",
+							)
 						}
 					};
 					if input.key.trim().is_empty() {
 						return error_response(StatusCode::BAD_REQUEST, "Key must not be empty");
 					}
-					match credentials.put(owner, provider, &input.key) {
+					let credential = AccountCredential {
+						provider: provider.to_owned(),
+						method: input.method,
+						secret: input.key,
+						fields: input.fields,
+					};
+					if let Err(error) = credential.validate() {
+						return error_response(StatusCode::BAD_REQUEST, &error.to_string());
+					}
+					if credential.chatgpt_session().is_some() {
+						return error_response(StatusCode::BAD_REQUEST, "This access method is a sign-in, not a key");
+					}
+					match credentials.put(owner, credential) {
 						Ok(change) => Some(change),
 						Err(_) => {
 							return error_response(
@@ -867,7 +1007,7 @@ mod credential_tests {
 			storage.clone(),
 			credentials.clone(),
 			"PUT",
-			Some("cloudflare"),
+			Some("local"),
 			r#"{"key":"private"}"#,
 			"Bearer master",
 		)
@@ -889,6 +1029,9 @@ mod credential_tests {
 			r#"{"key":"  "}"#,
 			r#"{"key":42}"#,
 			r#"{"key":"private","private":"extra"}"#,
+			r#"{"key":"private","method":"unknown"}"#,
+			r#"{"key":"private","method":""}"#,
+			r#"{"key":"private","fields":{"url":"https://10.0.0.1"}}"#,
 			"not-json-private",
 		] {
 			let (status, body) = call(
@@ -991,5 +1134,106 @@ mod credential_tests {
 			assert_eq!(body, serde_json::json!({"owner": "account", "status": "updated"}));
 		}
 		assert!(!storage.has_credentials().unwrap());
+	}
+
+	fn enabled() -> (Arc<dyn Storage>, Arc<Credentials>) {
+		let storage: Arc<dyn Storage> = Arc::new(SqliteStorage::new(":memory:").unwrap());
+		let key = base64::engine::general_purpose::STANDARD.encode([3; 32]);
+		let credentials = Arc::new(Credentials::new(storage.clone(), Some(&key)).unwrap());
+		(storage, credentials)
+	}
+
+	#[tokio::test]
+	async fn a_method_and_its_fields_are_stored_and_returned() {
+		let (storage, credentials) = enabled();
+		let put = |provider: &'static str, body: &'static str| {
+			call(
+				storage.clone(),
+				credentials.clone(),
+				"PUT",
+				Some(provider),
+				body,
+				"Bearer master",
+			)
+		};
+		let (status, row) = put("zai", r#"{"key":"plan-key-1234","method":"coding-plan"}"#).await;
+		assert_eq!(status, StatusCode::OK);
+		assert_eq!(row["method"], "coding-plan");
+		assert_eq!(row["fields"], serde_json::json!({}));
+		let (_, row) = put("zai", r#"{"key":"api-key-1234"}"#).await;
+		assert_eq!(row["method"], "api");
+
+		let (status, row) = put("cloudflare", r#"{"method":"api-token","key":"token-1234"}"#).await;
+		assert_eq!(status, StatusCode::BAD_REQUEST, "{row}");
+		let (status, row) = put(
+			"cloudflare",
+			r#"{"method":"api-token","key":"token-1234","fields":{"account_id":"023e105f4ecef8ad9ca31a8372d0c353"}}"#,
+		)
+		.await;
+		assert_eq!(status, StatusCode::OK);
+		assert_eq!(row["fields"]["account_id"], "023e105f4ecef8ad9ca31a8372d0c353");
+		assert_eq!(credentials.load("account").unwrap()[1].account.fields.len(), 1);
+
+		// A sign-in cannot be pasted as a key.
+		let (status, _) = put("chatgpt", r#"{"key":"sk-key"}"#).await;
+		assert_eq!(status, StatusCode::BAD_REQUEST);
+	}
+
+	#[tokio::test]
+	async fn the_provider_list_needs_the_master_key_and_names_every_method() {
+		let request = |auth: &str| Request::builder().header("Authorization", auth).body(()).unwrap();
+		let denied = handle_account_providers(request("Bearer wrong"), "master");
+		assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+		let response = handle_account_providers(request("Bearer master"), "master");
+		let body = response.into_body().collect().await.unwrap().to_bytes();
+		let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+		let zai = body["providers"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|provider| provider["id"] == "zai")
+			.unwrap();
+		assert_eq!(
+			zai["methods"][1],
+			serde_json::json!({
+				"id": "coding-plan", "label": "Coding Plan", "secret": "api_key", "fields": [], "coding_tools_only": false,
+			})
+		);
+	}
+
+	#[tokio::test]
+	async fn a_sign_in_starts_with_an_address_and_refuses_a_wrong_answer() {
+		let (_, credentials) = enabled();
+		let sign_in = |method: &'static str, provider: &'static str, body: String, auth: &'static str| {
+			let credentials = credentials.clone();
+			async move {
+				let request = Request::builder()
+					.method(method)
+					.header("Authorization", auth)
+					.body(Full::new(Bytes::from(body)))
+					.unwrap();
+				let response = handle_sign_in(request, credentials, "master", "account", provider).await;
+				let status = response.status();
+				let body = response.into_body().collect().await.unwrap().to_bytes();
+				(status, serde_json::from_slice::<serde_json::Value>(&body).unwrap())
+			}
+		};
+		let start = || r#"{"app_name":"octomind"}"#.to_owned();
+		let (status, _) = sign_in("POST", "chatgpt", start(), "Bearer wrong").await;
+		assert_eq!(status, StatusCode::UNAUTHORIZED);
+		let (status, body) = sign_in("POST", "openai", start(), "Bearer master").await;
+		assert_eq!(status, StatusCode::BAD_REQUEST);
+		assert_eq!(body["error"]["type"], "unsupported_provider");
+		let (status, _) = sign_in("POST", "chatgpt", "{}".into(), "Bearer master").await;
+		assert_eq!(status, StatusCode::BAD_REQUEST);
+		let (status, body) = sign_in("POST", "chatgpt", start(), "Bearer master").await;
+		assert_eq!(status, StatusCode::OK);
+		assert!(body["url"].as_str().unwrap().contains("agent_name_hint=octomind"));
+
+		let finish = serde_json::json!({"state": body["state"], "callback_url": "https://chatgpt.com/"});
+		let (status, body) = sign_in("PUT", "chatgpt", finish.to_string(), "Bearer master").await;
+		assert_eq!(status, StatusCode::BAD_REQUEST);
+		assert!(body["error"]["message"].as_str().unwrap().contains("not the address"));
+		assert!(credentials.load("account").unwrap().is_empty());
 	}
 }

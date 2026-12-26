@@ -143,8 +143,8 @@ chat requests. On OpenAI models before GPT-5.6 this can help route requests with
 the same prefix to the same cache; on GPT-5.6 and later the key only separates
 cache accounting, not routing.
 
-OctoHub does not send a cache key to other providers. That includes `chatgpt`,
-where parallel turns with the same key could share state. Your own cache markers
+`chatgpt` keeps state under this key, so there each conversation gets a key of its
+own. OctoHub does not send a cache key to other providers. Your own cache markers
 (`cache_control`) are passed on unchanged. A cache key does not guarantee a cache
 hit.
 

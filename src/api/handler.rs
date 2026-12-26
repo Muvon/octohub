@@ -2120,7 +2120,8 @@ mod tests {
 	#[test]
 	fn hidden_mode_keeps_the_failure_of_the_callers_own_provider_key() {
 		let upstream = anyhow::anyhow!("Z.ai API error 401: invalid api key");
-		let error: anyhow::Error = crate::proxy::engine::ByokFailure::from_upstream(&upstream, "zai", &[])
+		let credential = crate::auth::OwnerCredential::plain_key("zai", "private-zai-key");
+		let error: anyhow::Error = crate::proxy::engine::ByokFailure::from_upstream(&upstream, &credential, &[])
 			.unwrap()
 			.into();
 		let (status, detail) = classify_engine_error(&error);

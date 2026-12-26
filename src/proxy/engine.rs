@@ -7,11 +7,13 @@ use octolib::evaluation::{EvaluationError, EvaluationProviderFactory, Evaluation
 
 use crate::api::types::{CreateEvaluationRequest, CreateEvaluationResponse};
 use crate::storage::StoredEvaluation;
+use octolib::llm::account::AccountCredential;
+use octolib::llm::providers::chatgpt::SessionEnded;
 use octolib::llm::reference_models::reference_model_id;
 use octolib::llm::{
-	chat_completion_enforced, ChatCompletionParams, FunctionDefinition, ImageAttachment, ImageData, Message,
-	OutputFormat, ProviderFactory, ReasoningEffort, ResponseMode, SourceType, StructuredOutputRequest, ThinkingBlock,
-	VideoAttachment, VideoData,
+	chat_completion_enforced, AiProvider, ChatCompletionParams, FunctionDefinition, ImageAttachment, ImageData,
+	Message, OutputFormat, ProviderFactory, ReasoningEffort, ResponseMode, SourceType, StructuredOutputRequest,
+	ThinkingBlock, VideoAttachment, VideoData,
 };
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -362,6 +364,9 @@ pub struct EvaluationOutcome {
 	pub output_tokens: u64,
 }
 
+/// Builds the provider that runs on an owner's credential.
+type AccountProviderFactory = fn(&AccountCredential) -> Result<Box<dyn AiProvider>>;
+
 /// Core proxy engine that processes requests through octolib providers.
 ///
 /// `config` and `limiter` are live handles swapped on SIGHUP reload (see
@@ -369,6 +374,7 @@ pub struct EvaluationOutcome {
 /// at startup.
 pub struct ProxyEngine {
 	pub(crate) credentials: Arc<crate::auth::Credentials>,
+	account_provider: AccountProviderFactory,
 	pub(crate) storage: Arc<dyn Storage>,
 	/// Startup config load time stays fixed even when SIGHUP replaces the model map.
 	pub(crate) config_loaded_at: u64,
@@ -397,6 +403,7 @@ impl ProxyEngine {
 	) -> Self {
 		Self {
 			credentials,
+			account_provider: ProviderFactory::create_account_provider,
 			storage,
 			config_loaded_at,
 			config,
@@ -567,6 +574,8 @@ impl ProxyEngine {
 			}
 		}
 
+		let session_id = inherited_session_id.unwrap_or_else(|| format!("sess_{}", Uuid::new_v4().simple()));
+
 		// 2. Prepend resolved system message (if any) at the head of history
 		if let Some(sys) = system_msg {
 			messages.insert(0, sys);
@@ -596,7 +605,7 @@ impl ProxyEngine {
 		// do not move the pick — one old screenshot must not downgrade a whole
 		// conversation — they are omitted for a model that cannot read them,
 		// exactly what octomind does itself for a known text-only model.
-		let owner_credentials = match api_key.owner.clone() {
+		let mut owner_credentials = match api_key.owner.clone() {
 			Some(owner) => {
 				let credentials = self.credentials.clone();
 				tokio::task::spawn_blocking(move || credentials.load(&owner)).await??
@@ -697,7 +706,15 @@ impl ProxyEngine {
 			.as_ref()
 			.is_some_and(|t| matches!(t.format, TextFormat::JsonSchema { .. }))
 		{
-			retain_schema_enforcing_candidates(&mut candidates);
+			if byok {
+				candidates.retain(|(provider, model)| {
+					owner_credential(&owner_credentials, provider)
+						.and_then(|credential| (self.account_provider)(&credential.account))
+						.is_ok_and(|p| p.enforces_response_schema(model))
+				});
+			} else {
+				retain_schema_enforcing_candidates(&mut candidates);
+			}
 			if candidates.is_empty() {
 				return Err(anyhow!(SchemaNotEnforcedError {
 					model: routed_model.clone(),
@@ -731,6 +748,8 @@ impl ProxyEngine {
 			.is_some_and(|m| m.cache_ttl.as_deref() == Some(LONG_CACHE_TTL));
 
 		let cooldown = std::time::Duration::from_secs(config.server.provider_error_cooldown_secs);
+		// The access token of a sign-in the provider refused, until its one renewal.
+		let mut rejected_token: Option<String> = None;
 		let (provider_name, resolved_model, provider, mut provider_response, upstream_duration) = loop {
 			let (provider_name, resolved_model) = if byok {
 				candidates.first().context("BYOK candidates exhausted")?.clone()
@@ -743,13 +762,26 @@ impl ProxyEngine {
 					&routed_model,
 				)?
 			};
+			// A sign-in that is about to end, or that the provider just refused, gets
+			// new tokens before the call.
+			let mut renewal_error = None;
+			if byok
+				&& (rejected_token.is_some()
+					|| owner_credential(&owner_credentials, &provider_name)?.needs_renewal()?)
+			{
+				let owner = api_key.owner.as_deref().context("BYOK request has no owner")?;
+				let provider = provider_name.to_ascii_lowercase();
+				match self
+					.credentials
+					.renew_session(owner, &provider, rejected_token.clone())
+					.await
+				{
+					Ok(renewed) => owner_credentials = renewed,
+					Err(error) => renewal_error = Some(error),
+				}
+			}
 			let credential = if byok {
-				Some(
-					owner_credentials
-						.iter()
-						.find(|c| c.record.provider.eq_ignore_ascii_case(&provider_name))
-						.context("Missing credential for BYOK lane")?,
-				)
+				Some(owner_credential(&owner_credentials, &provider_name)?)
 			} else {
 				None
 			};
@@ -758,9 +790,16 @@ impl ProxyEngine {
 			tracing::Span::current().record("provider", provider_name.as_str());
 
 			let attempt = async {
+				if let Some(error) = renewal_error {
+					return Err(error);
+				}
+
 				// 5. Get provider instance
-				let provider = ProviderFactory::create_provider(&provider_name)
-					.with_context(|| format!("Provider '{}' not available", provider_name))?;
+				let provider = match credential {
+					Some(credential) => (self.account_provider)(&credential.account),
+					None => ProviderFactory::create_provider(&provider_name),
+				}
+				.with_context(|| format!("Provider '{}' not available", provider_name))?;
 
 				// Modality compatibility: fail fast so the outer loop can skip
 				// this candidate without counting it as a provider fault.
@@ -808,10 +847,10 @@ impl ProxyEngine {
 					&resolved_model,
 					req.max_output_tokens,
 					api_key.id,
+					&session_id,
 				);
 
-				if let Some(credential) = credential {
-					params = params.with_api_key(credential.key.clone());
+				if credential.is_some() {
 					// Each credential gets one attempt; the owner lane loop owns failover.
 					params.max_retries = 0;
 				}
@@ -950,7 +989,18 @@ impl ProxyEngine {
 						) {
 							return Err(err);
 						}
-						let failure = ByokFailure::from_upstream(&err, &provider_name, &owner_credentials)?;
+						let failure = ByokFailure::from_upstream(&err, credential, &owner_credentials)?;
+						// The refused token may only be an old one; a renewal tells.
+						if failure.status == hyper::StatusCode::UNAUTHORIZED
+							&& rejected_token.is_none()
+							&& !err.is::<SessionEnded>()
+						{
+							rejected_token = credential.session_token();
+							if rejected_token.is_some() {
+								continue;
+							}
+						}
+						rejected_token = None;
 						self.record_credential(
 							api_key,
 							credential,
@@ -1120,9 +1170,6 @@ impl ProxyEngine {
 
 		// 9. Store for observability. Use resolved_prev_id (None if chain didn't
 		// resolve) so we never persist a link to an unknown ID.
-		// session_id comes from the chain tail — no extra DB query needed.
-		let session_id = inherited_session_id.unwrap_or_else(|| format!("sess_{}", Uuid::new_v4().simple()));
-
 		let mut stored_output = serde_json::to_value(&output).unwrap_or(serde_json::Value::Null);
 		if let Some(provider_items) = stored_provider_items(&provider_response.exchange.response) {
 			stored_output
@@ -1912,9 +1959,13 @@ fn completion_params(
 	model: &str,
 	max_output_tokens: u32,
 	api_key_id: i64,
+	session_id: &str,
 ) -> ChatCompletionParams {
 	let params = ChatCompletionParams::new(messages, model, max_output_tokens);
-	// ChatGPT interprets this key as turn state; sibling turns must not share it.
+	// ChatGPT keeps turn state under this key, so only one conversation may use it.
+	if provider == "chatgpt" {
+		return params.with_prompt_cache_key(session_id);
+	}
 	if provider != "openai" {
 		return params;
 	}
@@ -2062,10 +2113,21 @@ fn byok_candidates(
 	lanes.into_iter().map(|(_, lane)| lane).collect()
 }
 
+fn owner_credential<'a>(
+	credentials: &'a [crate::auth::OwnerCredential],
+	provider: &str,
+) -> Result<&'a crate::auth::OwnerCredential> {
+	credentials
+		.iter()
+		.find(|c| c.record.provider.eq_ignore_ascii_case(provider))
+		.context("Missing credential for BYOK lane")
+}
+
 fn redact_credential_text(text: &str, credentials: &[crate::auth::OwnerCredential]) -> String {
-	credentials.iter().fold(text.to_owned(), |text, credential| {
-		text.replace(&credential.key, "[REDACTED]")
-	})
+	credentials
+		.iter()
+		.flat_map(|credential| &credential.secrets)
+		.fold(text.to_owned(), |text, secret| text.replace(secret, "[REDACTED]"))
 }
 
 fn redact_credential_json(value: &mut serde_json::Value, credentials: &[crate::auth::OwnerCredential]) {
@@ -2093,15 +2155,22 @@ fn redact_credential_json(value: &mut serde_json::Value, credentials: &[crate::a
 pub(crate) struct ByokFailure {
 	pub status: hyper::StatusCode,
 	message: String,
-	label: &'static str,
+	label: String,
 }
 
 impl ByokFailure {
 	pub(crate) fn from_upstream(
 		error: &anyhow::Error,
-		provider: &str,
+		credential: &crate::auth::OwnerCredential,
 		credentials: &[crate::auth::OwnerCredential],
 	) -> Result<Self> {
+		if error.is::<SessionEnded>() {
+			return Ok(Self {
+				status: hyper::StatusCode::UNAUTHORIZED,
+				message: SessionEnded.to_string(),
+				label: credential.label(),
+			});
+		}
 		let upstream_message = format!("{error:#}");
 		let status = match error.downcast_ref::<ProxyTimeoutError>() {
 			Some(ProxyTimeoutError::Upstream { .. }) => hyper::StatusCode::GATEWAY_TIMEOUT,
@@ -2113,7 +2182,7 @@ impl ByokFailure {
 		Ok(Self {
 			status,
 			message: redact_credential_text(&upstream_message, credentials),
-			label: crate::auth::byok_provider_label(&provider.to_ascii_lowercase()).context("Unsupported BYOK lane")?,
+			label: credential.label(),
 		})
 	}
 	fn retryable(&self) -> bool {
@@ -2122,7 +2191,7 @@ impl ByokFailure {
 }
 impl std::fmt::Display for ByokFailure {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-		write!(f, "Your {} key failed: {}", self.label, self.message)
+		write!(f, "Your {} failed: {}", self.label, self.message)
 	}
 }
 impl std::error::Error for ByokFailure {}
@@ -2833,25 +2902,17 @@ mod tests {
 mod byok_tests {
 	use super::*;
 	use crate::auth::{Credentials, OwnerCredential};
-	use crate::storage::credentials::{Credential, CredentialChange};
+	use crate::storage::credentials::CredentialChange;
 	use crate::storage::sqlite::SqliteStorage;
 	use base64::Engine;
+	use octolib::llm::account::API_KEY_METHOD;
 	use std::sync::{Mutex, RwLock};
 	use tracing::instrument::WithSubscriber;
 
 	fn credential(provider: &str, position: i64) -> OwnerCredential {
-		OwnerCredential {
-			key: format!("private-{provider}-key"),
-			record: Credential {
-				provider: provider.into(),
-				secret: "ciphertext".into(),
-				key_hint: "...hint".into(),
-				position,
-				created_at: 1,
-				last_used_at: None,
-				last_error: None,
-			},
-		}
+		let mut credential = OwnerCredential::plain_key(provider, &format!("private-{provider}-key"));
+		credential.record.position = position;
+		credential
 	}
 
 	#[test]
@@ -2879,18 +2940,15 @@ mod byok_tests {
 		let credentials = [credential("zai", 0)];
 		for status in [400, 401, 403, 404, 429, 500, 502, 503] {
 			let error = anyhow!("Z.ai API error {status}: rejected private-zai-key");
-			let failure = ByokFailure::from_upstream(&error, "zai", &credentials).unwrap();
+			let failure = ByokFailure::from_upstream(&error, &credentials[0], &credentials).unwrap();
 			assert_eq!(failure.status.as_u16(), status);
 			assert_eq!(failure.retryable(), matches!(status, 401 | 403 | 429 | 500..=599));
 			assert!(failure.to_string().starts_with("Your Z.ai key failed: "));
 			assert!(!format!("{failure:?}").contains("private-zai-key"));
 		}
-		let failure = ByokFailure::from_upstream(&anyhow!("connection closed"), "zai", &credentials).unwrap();
+		let failure = ByokFailure::from_upstream(&anyhow!("connection closed"), &credentials[0], &credentials).unwrap();
 		assert_eq!(failure.status, hyper::StatusCode::BAD_GATEWAY);
 		assert!(failure.retryable());
-		let params =
-			ChatCompletionParams::new(&[Message::user("hello")], "glm-5", 10).with_api_key(credentials[0].key.clone());
-		assert!(!format!("{params:?}").contains("private-zai-key"));
 		let mut exchange = serde_json::json!({"request": {"private-zai-key": "Bearer private-zai-key"}, "response": ["private-zai-key"]});
 		redact_credential_json(&mut exchange, &credentials);
 		assert!(!exchange.to_string().contains("private-zai-key"));
@@ -2937,6 +2995,55 @@ mod byok_tests {
 				}
 			}
 		}
+	}
+
+	/// An owner's provider at the mock upstream. Its own endpoint cannot be moved,
+	/// so the host's provider, which the environment points at the mock, carries
+	/// the owner's key instead.
+	struct MockedAccountProvider {
+		inner: Box<dyn AiProvider>,
+		key: String,
+	}
+
+	impl AiProvider for MockedAccountProvider {
+		fn name(&self) -> &str {
+			self.inner.name()
+		}
+		fn supports_model(&self, model: &str) -> bool {
+			self.inner.supports_model(model)
+		}
+		fn get_api_key(&self) -> Result<String> {
+			Ok(self.key.clone())
+		}
+		fn supports_vision(&self, model: &str) -> bool {
+			self.inner.supports_vision(model)
+		}
+		fn supports_structured_output(&self, model: &str) -> bool {
+			self.inner.supports_structured_output(model)
+		}
+		fn enforces_response_schema(&self, model: &str) -> bool {
+			self.inner.enforces_response_schema(model)
+		}
+		// What `async_trait` makes of the trait's method.
+		fn chat_completion<'a, 'b>(
+			&'a self,
+			params: ChatCompletionParams,
+		) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<octolib::llm::ProviderResponse>> + Send + 'b>>
+		where
+			'a: 'b,
+			Self: 'b,
+		{
+			self.inner.chat_completion(params.with_api_key(self.key.clone()))
+		}
+	}
+
+	fn mocked_account_provider(credential: &AccountCredential) -> Result<Box<dyn AiProvider>> {
+		// The real one has to accept the credential too.
+		ProviderFactory::create_account_provider(credential)?;
+		Ok(Box::new(MockedAccountProvider {
+			inner: ProviderFactory::create_provider(&credential.provider)?,
+			key: credential.secret.clone(),
+		}))
 	}
 
 	#[derive(Default)]
@@ -3044,12 +3151,33 @@ mod byok_tests {
 	}
 
 	#[test]
-	fn non_openai_dispatch_leaves_prompt_cache_key_unset() {
+	fn a_failure_names_what_the_owner_brought() {
+		let mut plan = credential("zai", 0);
+		plan.record.method = "coding-plan".into();
+		let failure = ByokFailure::from_upstream(&anyhow!("closed"), &plan, &[]).unwrap();
+		assert!(failure.to_string().starts_with("Your Z.ai Coding Plan key failed: "));
+
+		let mut login = credential("chatgpt", 0);
+		login.record.method = "login".into();
+		let ended = anyhow!("ChatGPT token endpoint error 400: private").context(SessionEnded);
+		let failure = ByokFailure::from_upstream(&ended, &login, &[]).unwrap();
+		assert_eq!(failure.status, hyper::StatusCode::UNAUTHORIZED);
+		assert!(failure.retryable());
+		assert_eq!(
+			failure.to_string(),
+			"Your ChatGPT sign-in failed: The ChatGPT sign-in has ended; sign in again"
+		);
+	}
+
+	#[test]
+	fn only_openai_and_chatgpt_receive_a_cache_key() {
 		// ChatGPT's endpoint is fixed; verify the params it receives without a live request.
-		for provider in ["chatgpt", "anthropic", "xai"] {
-			let params = completion_params(&[], provider, "m", 100, 42);
+		let key = |provider, session| completion_params(&[], provider, "m", 100, 42, session).prompt_cache_key;
+		assert_eq!(key("chatgpt", "sess_a").as_deref(), Some("sess_a"));
+		assert_eq!(key("openai", "sess_a"), key("openai", "sess_b"));
+		for provider in ["anthropic", "xai"] {
 			assert!(
-				params.prompt_cache_key.is_none(),
+				key(provider, "sess_a").is_none(),
 				"{provider} must not receive a Hub cache key"
 			);
 		}
@@ -3218,16 +3346,6 @@ mod byok_tests {
 		);
 	}
 
-	#[test]
-	fn every_byok_provider_is_an_octolib_provider() {
-		for (id, _) in crate::auth::BYOK_PROVIDERS {
-			assert!(
-				ProviderFactory::create_provider(id).is_ok(),
-				"{id} is unknown to octolib"
-			);
-		}
-	}
-
 	#[tokio::test]
 	async fn byok_only_models_run_on_the_owner_key_and_never_on_the_platform() {
 		let _lanes = OWNER_LANES_ENV.lock().await;
@@ -3264,7 +3382,8 @@ mod byok_tests {
 		let credentials = Arc::new(Credentials::new(storage.clone(), Some(&encryption_key)).unwrap());
 		let limiter = Arc::new(RwLock::new(Arc::new(ProviderLimiter::from_config(&config))));
 		let config = Arc::new(RwLock::new(Arc::new(config)));
-		let engine = ProxyEngine::new(storage.clone(), config.clone(), limiter, 1, credentials.clone());
+		let mut engine = ProxyEngine::new(storage.clone(), config.clone(), limiter, 1, credentials.clone());
+		engine.account_provider = mocked_account_provider;
 		let paths = || {
 			std::mem::take(&mut upstream.lock().unwrap().requests)
 				.into_iter()
@@ -3275,9 +3394,7 @@ mod byok_tests {
 			credentials
 				.update(
 					"account",
-					credentials
-						.put("account", provider, &format!("owner-private-{provider}-key"))
-						.unwrap(),
+					credentials.put_key("account", provider, &format!("owner-private-{provider}-key")),
 				)
 				.unwrap();
 		};
@@ -3390,7 +3507,8 @@ mod byok_tests {
 		let credentials = Arc::new(Credentials::new(storage.clone(), Some(&encryption_key)).unwrap());
 		let limiter = Arc::new(RwLock::new(Arc::new(ProviderLimiter::from_config(&config))));
 		let config = Arc::new(RwLock::new(Arc::new(config)));
-		let engine = ProxyEngine::new(storage.clone(), config.clone(), limiter, 1, credentials.clone());
+		let mut engine = ProxyEngine::new(storage.clone(), config.clone(), limiter, 1, credentials.clone());
+		engine.account_provider = mocked_account_provider;
 		let (response, _) = engine.process(request("face", None), &key, None, None).await.unwrap();
 		assert!(response.usage.byok.is_none());
 		assert!(serde_json::to_value(&response.usage).unwrap().get("byok").is_none());
@@ -3409,9 +3527,7 @@ mod byok_tests {
 			credentials
 				.update(
 					"account",
-					credentials
-						.put("account", provider, &format!("owner-private-{provider}-key"))
-						.unwrap(),
+					credentials.put_key("account", provider, &format!("owner-private-{provider}-key")),
 				)
 				.unwrap();
 		}
@@ -3585,6 +3701,8 @@ mod byok_tests {
 				"account",
 				CredentialChange::Put {
 					provider: "zai".into(),
+					method: API_KEY_METHOD.into(),
+					fields: Default::default(),
 					secret: "corrupt".into(),
 					key_hint: "...hint".into(),
 				},
@@ -3681,7 +3799,8 @@ mod byok_tests {
 		let credentials = Arc::new(Credentials::new(storage.clone(), Some(&encryption_key)).unwrap());
 		let limiter = Arc::new(RwLock::new(Arc::new(ProviderLimiter::from_config(&config))));
 		let config = Arc::new(RwLock::new(Arc::new(config)));
-		let engine = ProxyEngine::new(storage, config, limiter, 1, credentials);
+		let mut engine = ProxyEngine::new(storage, config, limiter, 1, credentials);
+		engine.account_provider = mocked_account_provider;
 		let paths = || -> Vec<String> {
 			let mut state = upstream.lock().unwrap();
 			state.requests.drain(..).map(|(path, _)| path).collect()
@@ -3825,7 +3944,8 @@ mod byok_tests {
 		let credentials = Arc::new(Credentials::new(storage.clone(), None).unwrap());
 		let limiter = Arc::new(RwLock::new(Arc::new(ProviderLimiter::from_config(&config))));
 		let config = Arc::new(RwLock::new(Arc::new(config)));
-		let engine = ProxyEngine::new(storage.clone(), config, limiter, 1, credentials);
+		let mut engine = ProxyEngine::new(storage.clone(), config, limiter, 1, credentials);
+		engine.account_provider = mocked_account_provider;
 
 		// The chain lives on featherless, whose provider has no keepalive policy:
 		// the ping gets an empty, zero-usage reply and never reaches anthropic.

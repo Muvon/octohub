@@ -247,6 +247,9 @@ pub trait Storage: Send + Sync {
 		owner: &str,
 		change: credentials::CredentialChange,
 	) -> Result<Vec<credentials::Credential>>;
+	/// Wait until no other octohub instance renews a sign-in of this owner, and keep
+	/// them out until the returned guard is dropped. Both may block.
+	fn lock_session_renewal(&self, owner: &str) -> Result<Box<dyn Send>>;
 	// API key management
 	/// Create a new API key. `allowed_models` is persisted as-is: `None`
 	/// means unrestricted, `Some(list)` restricts to that exact set.
@@ -580,5 +583,101 @@ mod scoped_key_tests {
 		assert!(decode_allowed_models(Some("[5]".into())).is_err());
 		assert_eq!(decode_allowed_models(None).unwrap(), None);
 		assert_eq!(decode_allowed_models(Some("[]".into())).unwrap(), Some(vec![]));
+	}
+}
+
+#[cfg(test)]
+mod credential_storage_tests {
+	use super::credentials::CredentialChange;
+	use super::*;
+	use std::collections::BTreeMap;
+	use std::sync::mpsc;
+	use std::time::Duration;
+
+	const OWNER: &str = "credential-test";
+
+	fn put(provider: &str, method: &str, fields: &[(&str, &str)]) -> CredentialChange {
+		CredentialChange::Put {
+			provider: provider.into(),
+			method: method.into(),
+			fields: fields
+				.iter()
+				.map(|(id, value)| ((*id).into(), (*value).into()))
+				.collect(),
+			secret: "first".into(),
+			key_hint: "...hint".into(),
+		}
+	}
+
+	fn renew(previous: &str, secret: &str) -> CredentialChange {
+		CredentialChange::Renew {
+			provider: "chatgpt".into(),
+			previous: previous.into(),
+			secret: secret.into(),
+		}
+	}
+
+	fn verify(storage: &dyn Storage) -> Result<()> {
+		storage.update_credentials(OWNER, CredentialChange::Clear)?;
+		storage.update_credentials(OWNER, put("chatgpt", "login", &[]))?;
+		storage.update_credentials(OWNER, put("cloudflare", "api-token", &[("account_id", "023e")]))?;
+		let rows = storage.owner_credentials(OWNER)?;
+		assert_eq!(rows[0].method, "login");
+		assert_eq!(rows[0].fields, BTreeMap::new());
+		assert_eq!(rows[1].method, "api-token");
+		assert_eq!(rows[1].fields["account_id"], "023e");
+
+		storage.update_credentials(OWNER, renew("first", "second"))?;
+		assert_eq!(storage.owner_credentials(OWNER)?[0].secret, "second");
+		// The tokens this renewal started from are gone, so its result is too.
+		storage.update_credentials(OWNER, renew("first", "third"))?;
+		assert_eq!(storage.owner_credentials(OWNER)?[0].secret, "second");
+		storage.update_credentials(OWNER, CredentialChange::Delete("chatgpt".into()))?;
+		storage.update_credentials(OWNER, renew("second", "third"))?;
+		let rows = storage.owner_credentials(OWNER)?;
+		assert_eq!(rows.len(), 1, "a renewal never brings a removed sign-in back");
+		assert_eq!(rows[0].provider, "cloudflare");
+		storage.update_credentials(OWNER, CredentialChange::Clear)?;
+		Ok(())
+	}
+
+	/// Two octohub instances are two connections to one database.
+	fn verify_lock(storage: Arc<dyn Storage>) -> Result<()> {
+		let held = storage.lock_session_renewal(OWNER)?;
+		drop(storage.lock_session_renewal("another-owner")?);
+		let (sender, receiver) = mpsc::channel();
+		let waiting = storage.clone();
+		let waiter = std::thread::spawn(move || {
+			let lock = waiting.lock_session_renewal(OWNER);
+			sender.send(lock.is_ok())
+		});
+		assert!(receiver.recv_timeout(Duration::from_millis(300)).is_err());
+		drop(held);
+		assert!(receiver.recv_timeout(Duration::from_secs(5))?);
+		waiter.join().expect("the waiting thread ends")?;
+		Ok(())
+	}
+
+	#[test]
+	fn sqlite_access_methods() -> Result<()> {
+		verify(&sqlite::SqliteStorage::new(":memory:")?)
+	}
+
+	#[test]
+	#[ignore = "requires a disposable PostgreSQL database in OCTOHUB_TEST_POSTGRES_URL"]
+	fn postgres_access_methods() -> Result<()> {
+		let storage = Arc::new(postgres::PostgresStorage::new(&std::env::var(
+			"OCTOHUB_TEST_POSTGRES_URL",
+		)?)?);
+		verify(storage.as_ref())?;
+		verify_lock(storage)
+	}
+
+	#[test]
+	#[ignore = "requires a disposable MySQL database in OCTOHUB_TEST_MYSQL_URL"]
+	fn mysql_access_methods() -> Result<()> {
+		let storage = Arc::new(mysql::MysqlStorage::new(&std::env::var("OCTOHUB_TEST_MYSQL_URL")?)?);
+		verify(storage.as_ref())?;
+		verify_lock(storage)
 	}
 }

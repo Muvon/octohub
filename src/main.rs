@@ -477,6 +477,13 @@ async fn route_admin(
 		(Method::PUT | Method::DELETE, ["owners", owner, "credentials", provider]) => {
 			api::admin::handle_credentials(req, storage, credentials, master_key, owner, Some(provider)).await
 		}
+		// POST/PUT /v1/admin/owners/:owner/credentials/:provider/sign-in — start and
+		// finish a sign-in for a provider that takes no key
+		(Method::POST | Method::PUT, ["owners", owner, "credentials", provider, "sign-in"]) => {
+			api::admin::handle_sign_in(req, credentials, master_key, owner, provider).await
+		}
+		// GET /v1/admin/providers — the providers owners can bring
+		(Method::GET, ["providers"]) => api::admin::handle_account_providers(req, master_key),
 		// GET /v1/admin/status — per-model health observed from real traffic
 		(Method::GET, ["status"]) => api::admin::handle_status(req, master_key).await,
 		// GET /v1/admin/usage
