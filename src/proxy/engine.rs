@@ -3509,7 +3509,9 @@ mod byok_tests {
 		let busy = || Err(anyhow!("ChatGPT token endpoint error 503"));
 		let ended = || Err(anyhow!("refused").context(SessionEnded));
 		type Outcome = fn() -> Result<AccountSession>;
-		let cases: [(u64, bool, Outcome, &[&str], Option<&str>); 5] = [
+		// When the token ends, whether it is refused, what a renewal gives, the tokens sent, the failure.
+		type Case = (u64, bool, Outcome, &'static [&'static str], Option<&'static str>);
+		let cases: [Case; 5] = [
 			(soon, false, renewed, &["new"], None),
 			(soon, false, busy, &["old"], None),
 			(LATER, true, renewed, &["old", "new"], None),
