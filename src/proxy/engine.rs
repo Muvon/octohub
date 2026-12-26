@@ -777,7 +777,14 @@ impl ProxyEngine {
 					.await
 				{
 					Ok(renewed) => owner_credentials = renewed,
-					Err(error) => renewal_error = Some(error),
+					Err(error) if error.is::<SessionEnded>() => renewal_error = Some(error),
+					Err(error) => {
+						tracing::warn!(provider = %provider, error = %format!("{error:#}"), "Renewing an owner's sign-in failed");
+						// Tokens that only end soon still work; refused ones do not.
+						if rejected_token.is_some() {
+							renewal_error = Some(anyhow::anyhow!("it could not be renewed right now, try again"));
+						}
+					}
 				}
 			}
 			let credential = if byok {
@@ -3052,6 +3059,8 @@ mod byok_tests {
 		// 200 bodies by path, for lanes that do not speak the chat-completions shape.
 		replies: std::collections::HashMap<String, serde_json::Value>,
 		responses_sse: Option<serde_json::Value>,
+		// An Authorization header that gets a 401 whatever the path.
+		refused_auth: Option<String>,
 		requests: Vec<(String, String)>,
 		bodies: Vec<serde_json::Value>,
 	}
@@ -3087,7 +3096,8 @@ mod byok_tests {
                                 let mut state = state.lock().unwrap();
                                 state.requests.push((path.clone(), auth.clone()));
 								state.bodies.push(serde_json::from_slice(&body).unwrap());
-                                (state.statuses.get(&path).copied().unwrap_or(200), state.replies.get(&path).cloned(), state.responses_sse.clone())
+                                let status = if state.refused_auth.as_ref() == Some(&auth) { 401 } else { state.statuses.get(&path).copied().unwrap_or(200) };
+                                (status, state.replies.get(&path).cloned(), state.responses_sse.clone())
                             };
                             if let (200, Some(response)) = (status, responses_sse) {
                                 let event = serde_json::json!({"type":"response.completed", "response":response});
@@ -3472,6 +3482,98 @@ mod byok_tests {
 			.process(request("auto", None), &narrow_auto, Some("main".into()), None)
 			.await
 			.expect("auto skips a pick this key may not use");
+		server.abort();
+	}
+
+	/// A sign-in at the mock upstream, which sees its access token as the key.
+	fn mocked_sign_in(credential: &AccountCredential) -> Result<Box<dyn AiProvider>> {
+		let session = credential.chatgpt_session().context("not a sign-in")?;
+		Ok(Box::new(MockedAccountProvider {
+			inner: ProviderFactory::create_provider("zai")?,
+			key: session.access_token().to_owned(),
+		}))
+	}
+
+	#[tokio::test]
+	async fn a_sign_in_is_renewed_before_it_ends_and_once_when_refused() {
+		use crate::auth::tests::{session, LATER};
+		use octolib::llm::providers::chatgpt::AccountSession;
+		let _lanes = OWNER_LANES_ENV.lock().await;
+		let (address, upstream, server) = mock_upstream().await;
+		let _env = EnvGuard::set(&[
+			("ZAI_API_URL", format!("http://{address}/zai")),
+			("ZAI_API_KEY", "platform-zai".into()),
+		]);
+		let soon = crate::storage::now_unix() + 60;
+		let renewed = || AccountSession::from_secret(&session("new", LATER));
+		let busy = || Err(anyhow!("ChatGPT token endpoint error 503"));
+		let ended = || Err(anyhow!("refused").context(SessionEnded));
+		type Outcome = fn() -> Result<AccountSession>;
+		let cases: [(u64, bool, Outcome, &[&str], Option<&str>); 5] = [
+			(soon, false, renewed, &["new"], None),
+			(soon, false, busy, &["old"], None),
+			(LATER, true, renewed, &["old", "new"], None),
+			(
+				LATER,
+				true,
+				ended,
+				&["old"],
+				Some("The ChatGPT sign-in has ended; sign in again"),
+			),
+			(
+				LATER,
+				true,
+				busy,
+				&["old"],
+				Some("it could not be renewed right now, try again"),
+			),
+		];
+		for (expires_at, refused, outcome, tokens, failure) in cases {
+			let config: Config = toml::from_str("[server]\napi_key = \"master\"").unwrap();
+			let storage = Arc::new(SqliteStorage::new(":memory:").unwrap());
+			let key = storage
+				.create_api_key("account key", None, Some("account"), None, None)
+				.unwrap();
+			let encryption_key = base64::engine::general_purpose::STANDARD.encode([1; 32]);
+			let credentials = Credentials::new(storage.clone(), Some(&encryption_key))
+				.unwrap()
+				.with_renewal(Arc::new(move |_| Box::pin(async move { outcome() })));
+			let sign_in = AccountCredential {
+				provider: "chatgpt".into(),
+				method: "login".into(),
+				secret: session("old", expires_at),
+				fields: Default::default(),
+			};
+			credentials
+				.update("account", credentials.put("account", sign_in).unwrap())
+				.unwrap();
+			let limiter = Arc::new(RwLock::new(Arc::new(ProviderLimiter::from_config(&config))));
+			let config = Arc::new(RwLock::new(Arc::new(config)));
+			let mut engine = ProxyEngine::new(storage.clone(), config, limiter, 1, Arc::new(credentials));
+			engine.account_provider = mocked_sign_in;
+			upstream.lock().unwrap().refused_auth = refused.then(|| "Bearer old".to_string());
+
+			let result = engine.process(request("chatgpt:glm-5", None), &key, None, None).await;
+			let seen: Vec<String> = std::mem::take(&mut upstream.lock().unwrap().requests)
+				.into_iter()
+				.map(|(_, auth)| auth.trim_start_matches("Bearer ").to_owned())
+				.collect();
+			assert_eq!(seen, tokens, "{failure:?}");
+			let error = storage.owner_credentials("account").unwrap()[0].last_error.clone();
+			match failure {
+				None => {
+					assert_eq!(result.unwrap().0.usage.byok, Some(true));
+					assert!(error.is_none());
+				}
+				Some(sentence) => {
+					assert_eq!(
+						result.err().unwrap().to_string(),
+						format!("Your ChatGPT sign-in failed: {sentence}")
+					);
+					assert_eq!(error.unwrap().message, sentence);
+				}
+			}
+		}
 		server.abort();
 	}
 

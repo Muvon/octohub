@@ -56,7 +56,16 @@ const SIGN_IN_TTL_SECS: u64 = 30 * 60;
 /// the new tokens. Well under the smallest pool (10), so the second is always there.
 const MAX_RENEWALS_AT_ONCE: usize = 4;
 
-type Renewal = Arc<
+/// New tokens exist nowhere else until they are stored, so one database hiccup must not lose them.
+const STORE_ATTEMPTS: u32 = 3;
+const STORE_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// A storage failure without the driver's message, which can echo what was stored.
+fn storage_failure(error: anyhow::Error) -> anyhow::Error {
+	anyhow::anyhow!("Session storage failed: {}", crate::storage::error_class(&error))
+}
+
+pub(crate) type Renewal = Arc<
 	dyn Fn(AccountSession) -> futures_util::future::BoxFuture<'static, anyhow::Result<AccountSession>> + Send + Sync,
 >;
 
@@ -346,7 +355,7 @@ impl Credentials {
 			let runtime = tokio::runtime::Handle::current();
 			let this = this.clone();
 			tokio::task::spawn_blocking(move || {
-				let _lock = this.storage.lock_session_renewal(&owner)?;
+				let _lock = this.storage.lock_session_renewal(&owner).map_err(storage_failure)?;
 				this.renew_locked(&runtime, &owner, &provider, rejected.as_deref())
 			})
 			.await?
@@ -363,7 +372,7 @@ impl Credentials {
 	) -> anyhow::Result<Arc<Vec<OwnerCredential>>> {
 		// Another instance may have renewed it; the cache would not know.
 		self.forget(owner);
-		let credentials = self.load(owner)?;
+		let credentials = self.load(owner).map_err(storage_failure)?;
 		let Some((credential, session)) = credentials
 			.iter()
 			.filter(|credential| credential.record.provider == provider)
@@ -375,15 +384,25 @@ impl Credentials {
 			return Ok(credentials);
 		}
 		let renewed = runtime.block_on((self.renewal)(session))?;
-		self.update(
+		let secret = self.seal(&(owner, provider), &renewed.to_secret()?)?;
+		let mut attempt = 1;
+		while let Err(error) = self.update(
 			owner,
 			crate::storage::credentials::CredentialChange::Renew {
 				provider: provider.to_owned(),
 				previous: credential.record.secret.clone(),
-				secret: self.seal(&(owner, provider), &renewed.to_secret()?)?,
+				secret: secret.clone(),
 			},
-		)?;
-		self.load(owner)
+		) {
+			let error = storage_failure(error);
+			if attempt == STORE_ATTEMPTS {
+				return Err(error);
+			}
+			tracing::warn!(attempt, error = %error, "Storing a renewed session failed; trying again");
+			attempt += 1;
+			std::thread::sleep(STORE_RETRY_DELAY);
+		}
+		self.load(owner).map_err(storage_failure)
 	}
 
 	fn forget(&self, owner: &str) {
@@ -468,6 +487,11 @@ impl OwnerCredential {
 
 #[cfg(test)]
 impl Credentials {
+	pub(crate) fn with_renewal(mut self, renewal: Renewal) -> Self {
+		self.renewal = renewal;
+		self
+	}
+
 	/// The change that stores a plain API key.
 	pub(crate) fn put_key(
 		&self,
@@ -489,7 +513,7 @@ impl Credentials {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 	use super::*;
 
 	#[test]
@@ -630,7 +654,7 @@ mod tests {
 	}
 
 	/// A ChatGPT session as octolib stores it.
-	fn session(access_token: &str, expires_at: u64) -> String {
+	pub(crate) fn session(access_token: &str, expires_at: u64) -> String {
 		serde_json::json!({
 			"host_id": "urn:uuid:host",
 			"registration": {
@@ -661,7 +685,7 @@ mod tests {
 		credentials.update(owner, change).unwrap();
 	}
 
-	const LATER: u64 = 4_000_000_000;
+	pub(crate) const LATER: u64 = 4_000_000_000;
 
 	/// Credentials whose renewals answer `outcome` and are counted.
 	fn renewing(
