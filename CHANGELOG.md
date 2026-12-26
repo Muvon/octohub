@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.22.0] - 2026-12-26
+
+BYOK requests can now report configurable costs.
+
+### ✨ New Features & Enhancements
+
+- **byok**: report configurable costs for BYOK requests `4fc273d1`
+
+### 🔄 Other Changes
+
+1 maintenance, dependency, and tooling update not listed individually.
+
 ## [0.21.1] - 2026-12-26
 
 ### 🔧 Improvements & Optimizations
