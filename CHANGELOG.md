@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.21.1] - 2026-12-26
+
+### 🔧 Improvements & Optimizations
+
+- **proxy**: clarify BYOK test case types `86154c7d`
+
+### 🔄 Other Changes
+
+1 maintenance, dependency, and tooling update not listed individually.
+
 ## [0.21.0] - 2026-12-26
 
 Provider-specific owner credentials are supported, and transient session renewal failures are handled.
