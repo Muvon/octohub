@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.21.0] - 2026-12-26
+
+Provider-specific owner credentials are supported, and transient session renewal failures are handled.
+
+### ✨ New Features & Enhancements
+
+- **auth**: support provider-specific owner credentials `3e705c5a`
+
+### 🔧 Improvements & Optimizations
+
+- **release**: reuse the Rust build workflow `4c3d7ac0`
+
+### 🐛 Bug Fixes & Stability
+
+- **session**: handle transient session renewal failures `b72eb876`
+
+### 📚 Documentation & Examples
+
+- **docs**: align documentation with current OctoHub behavior `5f79a309`
+
+### 🔄 Other Changes
+
+2 maintenance, dependency, and tooling updates not listed individually.
+
 ## [0.20.1] - 2026-12-23
 
 ### 🔄 Other Changes
