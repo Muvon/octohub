@@ -189,7 +189,8 @@ provider keys (see
 "grok-4.7" = ["openrouter:x-ai/grok-4.7"]
 
 [byok]
-extend_models = true   # default
+extend_models = true         # default
+request_cost_usd = 0.00005   # optional
 
 [byok.models]
 "grok-4.7"      = ["xai:grok-4.7"]
@@ -203,6 +204,9 @@ extend_models = true   # default
   for one of its providers.
 - To stop paying for a model without taking it from owners who bring a key,
   move its line from `[models]` to `[byok.models]`.
+- `request_cost_usd`: what you charge for one call on an owner's key. Responses report it
+  as `usage.cost`; the stored row keeps the provider's cost. Unset, both have the
+  provider's cost. OctoHub only reports this number and bills nothing.
 - A model listed nowhere needs no entry: `anthropic:claude-opus-5` goes to that
   provider under that exact name.
 

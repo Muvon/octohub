@@ -336,6 +336,12 @@ pub struct ByokConfig {
 	/// owners whose stored key covers one of its lanes.
 	#[serde(default)]
 	pub models: HashMap<String, Vec<String>>,
+	/// What the operator charges an owner for one call on the owner's own key.
+	/// Set: the response reports it as `usage.cost`, because the client is not
+	/// charged the provider's price. Unset: the response reports that price. The
+	/// stored row has the provider's price either way.
+	#[serde(default)]
+	pub request_cost_usd: Option<f64>,
 }
 
 impl Default for ByokConfig {
@@ -343,6 +349,7 @@ impl Default for ByokConfig {
 		Self {
 			extend_models: true,
 			models: HashMap::new(),
+			request_cost_usd: None,
 		}
 	}
 }
@@ -730,6 +737,11 @@ impl Config {
 	/// `[models]` (it adds lanes), but not one of another kind, and every lane must
 	/// name a provider whose key an owner can store.
 	fn validate_byok(&self) -> Result<()> {
+		if let Some(cost) = self.byok.request_cost_usd {
+			if !cost.is_finite() || cost < 0.0 {
+				anyhow::bail!("[byok].request_cost_usd must be zero or more, got {}", cost);
+			}
+		}
 		for (alias, entries) in &self.byok.models {
 			if self.embedding_models.contains_key(alias)
 				|| self.media_models.contains_key(alias)
@@ -1255,6 +1267,22 @@ mod tests {
             "#
 		))
 		.unwrap()
+	}
+
+	#[test]
+	fn byok_request_cost_is_optional_and_never_negative() {
+		assert_eq!(byok_config("").byok.request_cost_usd, None);
+		for (value, valid) in [
+			("0.0", true),
+			("0.00005", true),
+			("-0.00005", false),
+			("nan", false),
+			("inf", false),
+		] {
+			let config = byok_config(&format!("[byok]\nrequest_cost_usd = {value}"));
+			assert!(config.byok.request_cost_usd.is_some());
+			assert_eq!(config.validate_byok().is_ok(), valid, "{value}");
+		}
 	}
 
 	#[test]

@@ -121,8 +121,12 @@ db_url = "sqlite://octohub.db"  # SQLite (default), MySQL, or PostgreSQL DSN
 # extend_models = false, instead of [models]. An alias listed only here answers
 # 403 without such a key. Any provider:model works on the owner's key unlisted.
 #
+# request_cost_usd is what you charge for one call on such a key: responses report
+# it as the cost, the stored row keeps the provider's. Unset, both have the latter.
+#
 # [byok]
 # extend_models = true
+# request_cost_usd = 0.00005
 #
 # [byok.models]
 # "claude-opus-5" = ["anthropic:claude-opus-5", "openrouter:anthropic/claude-opus-5"]

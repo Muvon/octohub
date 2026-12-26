@@ -519,4 +519,7 @@ usage chunk, so only with `stream_options.include_usage`; the stored row has it
 either way. The provider's token cost is in `usage.cost` in the stored row and in
 `/v1/completions` responses; chat responses have only the token counts and `byok`.
 If you charge a fee for BYOK requests, bill it in your own backend; OctoHub does
-not.
+not. Set the fee in
+[`[byok].request_cost_usd`](./03-configuration.md#lanes-for-users-own-keys-byok) and
+responses report it as `usage.cost`, so a client that adds up its costs sees what you
+charge. The stored row keeps the provider's cost.

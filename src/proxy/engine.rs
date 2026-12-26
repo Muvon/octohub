@@ -1166,7 +1166,13 @@ impl ProxyEngine {
 			model: resolved_model.clone(),
 			provider: provider.name().to_string(),
 			output: output.clone(),
-			usage: usage.clone(),
+			usage: match config.byok.request_cost_usd {
+				Some(cost) if byok => Usage {
+					cost: Some(cost),
+					..usage.clone()
+				},
+				_ => usage.clone(),
+			},
 			// Mirror everything the upstream provider returned: clients must
 			// not have to re-parse text to recover schema-validated JSON or
 			// know why generation stopped.
@@ -3725,6 +3731,29 @@ mod byok_tests {
 			assert!(!rows[0].last_error.as_ref().unwrap().message.contains("owner-private"));
 			assert!(rows[1].last_used_at.is_some());
 		}
+		// With a request cost set, the client sees that and the stored row the provider's price.
+		let without_cost = engine.config();
+		for cost in [0.0, 0.00005] {
+			let mut with_cost = (*without_cost).clone();
+			with_cost.byok.request_cost_usd = Some(cost);
+			*config.write().unwrap() = Arc::new(with_cost);
+			let (own_key, _) = engine
+				.process(request("ollama:glm-5", None), &key, None, None)
+				.await
+				.unwrap();
+			assert_eq!(own_key.usage.byok, Some(true));
+			assert_eq!(own_key.usage.cost, Some(cost));
+			let stored = storage.get_completion(&own_key.id).unwrap().unwrap();
+			assert!(stored.usage["cost"].as_f64().unwrap() > cost);
+			let (platform, _) = engine
+				.process(request("platform", None), &key, None, None)
+				.await
+				.unwrap();
+			let stored = storage.get_completion(&platform.id).unwrap().unwrap();
+			assert!(platform.usage.byok.is_none());
+			assert_eq!(stored.usage["cost"], serde_json::json!(platform.usage.cost));
+		}
+		*config.write().unwrap() = without_cost;
 		// Sticky replay and platform health/rate settings must not reorder the owner lanes.
 		engine
 			.provider_health
