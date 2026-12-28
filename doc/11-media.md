@@ -148,7 +148,7 @@ Fields for each task:
 
 // /v1/audio/speech
 { "input": "…", "voice": "alloy", "language": "en", "instructions": "…",
-  "speed": 1.0,
+  "speed": 1.0, "duration_secs": 30.0,
   "output": { "format": "mp3", "sample_rate_hz": 24000, "channels": 1 } }
 
 // /v1/audio/transcriptions
@@ -158,6 +158,9 @@ Fields for each task:
 
 `size` accepts `"1024x1024"` (exact dimensions) or `"16:9"` (aspect ratio).
 Anything else is a 400.
+
+`duration_secs` on `/v1/audio/speech` is the length of music and sound effects. A
+speech model has no such setting: its clip is as long as the text.
 
 ### Binary inputs
 

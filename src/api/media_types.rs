@@ -205,6 +205,9 @@ pub struct SpeechRequest {
 	pub instructions: Option<String>,
 	#[serde(default)]
 	pub speed: Option<f64>,
+	/// Length to generate, for music and sound effects; speech follows its text.
+	#[serde(default)]
+	pub duration_secs: Option<f64>,
 	#[serde(default)]
 	pub output: Option<AudioOutput>,
 }

@@ -151,6 +151,7 @@ impl MediaRequest {
 				map.insert("input".into(), r.input.clone().into());
 				map.insert("voice".into(), r.voice.clone().into());
 				insert_opt(map, "language", r.language.clone());
+				insert_opt(map, "duration_secs", r.duration_secs);
 			}
 			Self::Transcription(r) => {
 				map.insert("task".into(), "transcription".into());
@@ -913,6 +914,7 @@ async fn submit(request: &MediaRequest, config: &Config, provider_name: &str, mo
 			octo.language = r.language.clone();
 			octo.instructions = r.instructions.clone();
 			octo.speed = r.speed;
+			octo.duration_secs = r.duration_secs;
 			if let Some(output) = r.output.clone() {
 				octo.output = output.into_spec().map_err(bad_request)?;
 			}
@@ -1582,6 +1584,21 @@ mod tests {
 		// Absent optional fields are omitted rather than stored as null noise.
 		assert!(stored.get("seed").is_none());
 		assert!(stored.get("mask").is_none());
+	}
+
+	/// The stored length is what a caller bills a clip by when the provider
+	/// reports none.
+	#[test]
+	fn a_requested_sound_length_is_stored() {
+		let speech = |body: serde_json::Value| {
+			MediaRequest::Speech(Box::new(serde_json::from_value(body).expect("speech body parses"))).redacted()
+		};
+		let music = speech(
+			serde_json::json!({"model":"eleven-music","input":"lofi beats","voice":"default","duration_secs":30}),
+		);
+		assert_eq!(music["duration_secs"], serde_json::json!(30.0));
+		let voice = speech(serde_json::json!({"model":"tts","input":"hello","voice":"default"}));
+		assert!(voice.get("duration_secs").is_none());
 	}
 
 	#[test]
