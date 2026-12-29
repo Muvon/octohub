@@ -300,6 +300,22 @@ number comes from:
 | `estimate` | Computed from the reference prices that come with OctoHub (in the octolib library). |
 | `unavailable` | The price is not known: `cost` is `null` and the response has a `cost_unavailable` warning. |
 
+For the fal models with a known unit price, the estimate is the number of billing
+units fal reports for the finished job (`usage.metadata.billable_units`) times the
+list price of one unit. It covers what a request leaves open, such as a clip whose
+length the model picks. If fal reports no units, OctoHub works the cost out from the
+request and takes the dearest case for anything the request leaves open.
+
+If you charge your own customers per second or per image, count what was produced:
+
+- **Images:** the number of `artifacts`.
+- **Video and sound:** `artifacts[].duration_secs` when the provider measures it.
+  Otherwise use the first `video_seconds` or `audio_seconds` entry in
+  `usage.line_items`, which holds the seconds the job is priced for.
+
+Don't use the `duration_secs` of the request. The provider may drop it, and
+`provider_options` can set another length.
+
 `null` is not zero: the request did cost something, but OctoHub doesn't know how
 much, and `total_cost` doesn't include it. Watch
 `octohub_media_cost_unknown_total` to see how often this happens.

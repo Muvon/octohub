@@ -1586,8 +1586,8 @@ mod tests {
 		assert!(stored.get("mask").is_none());
 	}
 
-	/// The stored length is what a caller bills a clip by when the provider
-	/// reports none.
+	/// The record shows what was asked. A bill reads the length of the clip from
+	/// the result and `usage`, because a provider can drop or replace this one.
 	#[test]
 	fn a_requested_sound_length_is_stored() {
 		let speech = |body: serde_json::Value| {
