@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.23.1] - 2027-01-02
+
+### 🔄 Other Changes
+
+1 maintenance, dependency, and tooling update not listed individually.
+
 ## [0.23.0] - 2026-12-29
 
 Media requests can now specify the requested audio duration.
